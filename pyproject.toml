@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "epoch-memory"
+version = "0.3.0"
+description = "Event-driven episodic memory (HippoGraph) & demand-driven context paging (Epoch-ReFold) for open AI agent harnesses."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.10"
+authors = [
+    {name = "tramtura"},
+]
+keywords = ["ai-agents", "memory", "mcp", "opencode", "context-management", "rag", "episodic-memory"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = []
+
+[project.optional-dependencies]
+fast-dense = ["numpy>=1.24"]
+dev = ["pytest>=8.0"]
+
+[project.urls]
+Homepage = "https://github.com/tramtura/epoch-memory"
+Repository = "https://github.com/tramtura/epoch-memory"
+Issues = "https://github.com/tramtura/epoch-memory/issues"
+
+[project.scripts]
+epoch-memory-mcp = "epoch_memory.mcp_server:main"
+epoch-memory-hook = "epoch_memory.hooks_cli:main"
+
+[tool.setuptools.packages.find]
+include = ["epoch_memory*"]

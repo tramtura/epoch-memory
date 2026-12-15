@@ -1,0 +1,12 @@
+# Example standalone MCP integration for Hermes Agent (works out of the box with `pip install epoch-memory`)
+mcp_servers:
+  epoch_memory:
+    command: "epoch-memory-mcp"
+    args:
+      - "--data-dir"
+      - "~/.epoch-memory/hermes"
+      - "--no-context-tools"
+    env:
+      EPOCH_MEMORY_EMBED_URL: ""     # Optional OpenAI-compatible or TEI /embed URL; "" = offline BM25 + Entity-PPR
+      EPOCH_MEMORY_EMBED_MODEL: ""   # Required for OpenAI / Ollama / OpenRouter (e.g. text-embedding-3-small)
+      EPOCH_MEMORY_EMBED_API_KEY: "" # Optional Bearer key

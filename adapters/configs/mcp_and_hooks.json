@@ -1,0 +1,47 @@
+{
+  "mcpServers": {
+    "epoch-memory": {
+      "command": "epoch-memory-mcp",
+      "args": [
+        "--data-dir",
+        "~/.epoch-memory/default",
+        "--no-context-tools"
+      ]
+    }
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "epoch-memory-hook session-start --claude-code --data-dir ~/.epoch-memory/default"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "epoch-memory-hook prefetch --claude-code --data-dir ~/.epoch-memory/default"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "epoch-memory-hook turn-complete --claude-code --data-dir ~/.epoch-memory/default"
+          }
+        ]
+      }
+    ]
+  }
+}

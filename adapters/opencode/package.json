@@ -1,0 +1,11 @@
+{
+  "name": "@epoch-memory/opencode-plugin",
+  "version": "0.3.0",
+  "type": "module",
+  "main": "index.js",
+  "license": "Apache-2.0",
+  "description": "OpenCode plugin for epoch-memory (HippoGraph L4 event-driven memory + Epoch-ReFold Tier 1 dead-tool pruning + Start-of-Session Push).",
+  "peerDependencies": {
+    "@opencode-ai/plugin": ">=0.1.0"
+  }
+}

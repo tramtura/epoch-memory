@@ -1,0 +1,5 @@
+include LICENSE NOTICE README.md README.ru.md SKILL.md pyproject.toml
+recursive-include docs *.md
+recursive-include benchmarks *.py
+recursive-include adapters *.py *.js *.json *.yaml
+recursive-include tests *.py

@@ -1,0 +1,5 @@
+{
+  "plugin": [
+    "file:///path/to/epoch-memory/adapters/opencode"
+  ]
+}
