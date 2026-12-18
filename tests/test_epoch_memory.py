@@ -270,7 +270,7 @@ def test_session_soft_hwm_prefold_warning_and_grace_fold(tmp_path):
         msgs = []
         for k in range(1, 7):
             msgs.append({"role": "user", "content": f"Turn {k}: analyze subsystem S-{k}"})
-            msgs.append({"role": "assistant", "content": f"Completed analysis for S-{k}."})
+            msgs.append({"role": "assistant", "content": f"Completed analysis for S-{k}. " + ("details " * 120)})
 
         # First call above HWM (105K < 140K hard): emits L8 TAMAS soft pre-fold warning, does NOT fold yet
         m1, st1 = mem.prepare_messages(msgs, current_tokens=105_000)
@@ -970,14 +970,25 @@ def test_stability_a3_board_budget_14k_and_l4_persisted_status(tmp_path):
     assert "session.goal" in board_txt
     assert "Finding 37" in board_txt  # normal recent slots survived!
 
-    # Empty title + non-empty summary has no leading ": " in L4; pinned -> persisted_to_l4=False; exists -> True
+    # Durable decision with same slot_id stays intact (board isolates to session namespace);
+    # pinned session_board note in the same session returns persisted_to_l4=False.
     store = HippoGraphStore(tmp_path / "hippograph.db")
     try:
-        store.remember("Pinned invariant", slot_id="pin.slot", category="decision", pinned=True)
+        dec = store.remember("Pinned invariant", slot_id="pin.slot", category="decision", pinned=True)
+        store.remember("Pinned board note", slot_id="board.pin", category="session_board", session_id="a3-sess", pinned=True)
+    finally:
+        store.close()
+    res_dec = json.loads(eng.handle_tool_call("commit_note", {
+        "slot_id": "pin.slot", "status": "CONFIRMED", "title": "", "summary": "Session scratch", "persist": True,
+    }))
+    assert res_dec["persisted_to_l4"] is True
+    store = HippoGraphStore(tmp_path / "hippograph.db")
+    try:
+        assert store.get(dec["rec_id"])["status"] == "active"
     finally:
         store.close()
     res_pin = json.loads(eng.handle_tool_call("commit_note", {
-        "slot_id": "pin.slot", "status": "CONFIRMED", "title": "", "summary": "Override attempt", "persist": True,
+        "slot_id": "board.pin", "status": "CONFIRMED", "title": "", "summary": "Override attempt", "persist": True,
     }))
     assert res_pin["persisted_to_l4"] is False
 
@@ -1015,10 +1026,14 @@ def test_stability_a4_a5_session_board_isolation_and_prefold_warning(tmp_path):
         assert st2.sync_board_note("Session B task beta", slot_id="N-01", title="B1", session_id="sess-B", rec_id="l5_b1") == "written"
         assert st2.sync_board_note("Anon task gamma", slot_id="N-01", title="AN1", session_id="", rec_id="l5_an1") == "written"
 
-        # Verify A is untouched, B is namespaced, anon is _anon:N-01
+        # Verify A keeps raw N-01, while B and anon isolate into distinct hashed board slots (b:<16hex>)
         assert st2.get("l5_a1")["status"] == "active" and st2.get("l5_a1")["slot_id"] == "N-01"
-        assert st2.get("l5_b1")["status"] == "active" and st2.get("l5_b1")["slot_id"] == "sess-B:N-01"
-        assert st2.get("l5_an1")["status"] == "active" and st2.get("l5_an1")["slot_id"] == "_anon:N-01"
+        assert st2.get("l5_b1")["status"] == "active" and st2.get("l5_b1")["slot_id"].startswith("b:")
+        assert st2.get("l5_an1")["status"] == "active" and st2.get("l5_an1")["slot_id"].startswith("b:")
+        assert st2.get("l5_b1")["slot_id"] != st2.get("l5_an1")["slot_id"]
+        with pytest.raises(ValueError, match="held by another session"):
+            st2.remember("Cross-session clobber", slot_id="N-01", category="decision", session_id="sess-B")
+        assert st2.get("l5_a1")["status"] == "active"  # reverse direction: remember() must NOT clobber S1 board!
 
         # 3rd-session collision on sess-C:X-1 -> deterministic alt_slot -> v2 -> REFUTED leaves 0 orphans & cleans _rec_ents
         assert st2.sync_board_note("Holder A", slot_id="X-1", title="HA", session_id="sess-A", rec_id="l5_ha") == "written"
@@ -1077,3 +1092,319 @@ def test_stability_a4_a5_session_board_isolation_and_prefold_warning(tmp_path):
         out, st_off = mem_off.prepare_messages(msgs, current_tokens=120_000)
         assert st_off["prefold_warning"] is False
         assert len(out) == 2
+
+
+def test_astra63_audit_9_bugs_regression(tmp_path):
+    """Regressions for every verified finding from the gpt-6.3-astra audit."""
+    import sqlite3
+
+    from epoch_memory.epoch_refold import _real_user_indexes
+    from epoch_memory.mcp_server import MemPagingMCPServer
+
+    # 1. Background notifications must NOT evict real user turns from protected tail
+    def u(s):
+        return {"role": "user", "content": s}
+
+    def a(s):
+        return {"role": "assistant", "content": s}
+    eng = EpochRefoldCore(read_only=True, context_length=200_000, prefold_warning=False)
+    msgs = (
+        [x for j in range(4) for x in (u(f"human{j}"), a("ok"))]
+        + [x for _ in range(3) for x in (u("[IMPORTANT: 2 background subagents completed]"), a("ok"))]
+    )
+    assert _real_user_indexes(msgs) == [0, 2, 4, 6]
+    folded = eng.compress(msgs, force=True)
+    verbatim_humans = [m["content"] for m in folded if m["role"] == "user" and str(m["content"]).startswith("human")]
+    assert len(verbatim_humans) >= 3 and "human3" in verbatim_humans
+
+    # 2. sync_board_note must never clobber non-session_board records or prefix-matching facts
+    g = HippoGraphStore(":memory:", use_fts=False)
+    try:
+        g.remember("shared fact", slot_id="key", rec_id="old_dec", category="decision")
+        assert g.sync_board_note("working", slot_id="key", session_id="A", rec_id="l5_1") == "written"
+        assert g.get("old_dec")["status"] == "active"
+
+        g.remember("independent fact", slot_id="A:topic#part", session_id="A", rec_id="sub_fact", category="fact")
+        assert g.sync_board_note("topic note", slot_id="topic", session_id="A", rec_id="l5_2") == "written"
+        assert g.get("sub_fact")["status"] == "active"
+
+        # 3. _tx() must rollback if COMMIT raises, leaving connection usable
+        g._conn.execute("CREATE TABLE parent(p INTEGER PRIMARY KEY)")
+        g._conn.execute("PRAGMA foreign_keys=ON")
+        g._conn.execute("CREATE TABLE child(c INTEGER REFERENCES parent(p) DEFERRABLE INITIALLY DEFERRED)")
+        with pytest.raises(sqlite3.IntegrityError):
+            with g._tx():
+                g._conn.execute("INSERT INTO child VALUES (1)")
+        assert not g._conn.in_transaction
+        assert g.advance_turn_tick() >= 1
+
+        # 6. _dense() must not let >=100 superseded records crowd out active matches
+        for _ in range(110):
+            g.remember("stale", slot_id="dense_x", vec=[1.0, 0.0])
+        g.remember("live target", slot_id="dense_x", vec=[0.8, 0.6], rec_id="live_dense")
+        hits = g.search("unrelated query", query_vec=[1.0, 0.0])
+        assert any(h["rec_id"] == "live_dense" for h in hits)
+    finally:
+        g.close()
+
+    # 4. on_session_reset() with same session_id + new text must write to L4 (not collide on rec_id)
+    g2 = HippoGraphStore(":memory:")
+    try:
+        e2 = EpochRefoldCore()
+        e2.session_id = "same-sid"
+        e2._save_state = lambda: None
+        e2.on_session_reset()
+        e2._tool_commit_note({"slot_id": "x", "title": "first", "status": "CONFIRMED"})
+        assert e2._sync_board_to_l4(g2) == 1
+        e2.on_session_reset()
+        e2._tool_commit_note({"slot_id": "x", "title": "second", "status": "CONFIRMED"})
+        assert e2._sync_board_to_l4(g2) == 1
+        active_texts = [r[0] for r in g2._conn.execute("SELECT text FROM records WHERE status='active'")]
+        assert active_texts == ["second"]
+    finally:
+        g2.close()
+
+    # 5. Single-turn huge tool output over threshold must be compressible (prevents 413 loop)
+    e5 = EpochRefoldCore(read_only=True, context_length=64_000, prefold_warning=False)
+    big_m = [
+        u("huge single task"),
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "a1", "function": {"name": "bash", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "a1", "content": "log " * 60_000},
+        a("ok"),
+    ]
+    assert e5.has_content_to_compress(big_m) is True
+    comp = e5.compress(big_m, force=True)
+    assert comp is not big_m and len(str(comp[2]["content"])) < 500 and "C-001" in e5.cards
+
+    # 7. Multimodal tool output must preserve non-text blocks (e.g. image_url) during pruning
+    e7 = EpochRefoldCore(read_only=True, card_min_chars=10, proactive_prune_min_reclaim_tokens=0, soft_prune_tokens=0)
+    mm_msgs = [
+        u("first"),
+        {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "view", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "a" * 1300}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}}]},
+        a("ok"),
+        u("next"),
+        a("ok"),
+        u("now"),
+    ]
+    pruned, cnt = e7.prune_tool_results_only(mm_msgs)
+    assert cnt == 1
+    assert isinstance(pruned[2]["content"], list)
+    assert any(isinstance(b, dict) and b.get("type") == "image_url" for b in pruned[2]["content"])
+
+    # 9. MemPagingMCPServer(include_context_tools=False) must reject tools/call for context tools
+    sess = MemorySession(tmp_path / "mcp_gate", session_id="s-mcp")
+    try:
+        srv = MemPagingMCPServer(sess, include_context_tools=False)
+        resp = srv.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "fold_epoch", "arguments": {"phase_summary": "p"}}})
+        assert resp is not None and "error" in resp and resp["error"]["code"] == -32602
+        assert sess.context._explicit_fold_pending is False
+    finally:
+        sess.close()
+
+
+def test_astra63_final_audit_regressions(tmp_path):
+    """Regression suite for GPT-6.3-Astra final control audit (C1-C2, M2-M9, L1-L2)."""
+    from epoch_memory.epoch_refold import _real_user_indexes
+
+    def u(s):
+        return {"role": "user", "content": s}
+
+    def a(s):
+        return {"role": "assistant", "content": s}
+
+    # C1: Two instances sharing session_id must NOT clobber each other's board notes / close() must not overwrite
+    s_dir = tmp_path / "c1"
+    s1 = MemorySession(s_dir, session_id="shared-c1")
+    s2 = MemorySession(s_dir, session_id="shared-c1")
+    try:
+        s1.handle_tool_call("commit_note", {"slot_id": "A", "status": "CONFIRMED", "title": "note A"})
+        s2.record_usage(5000, 100)  # must reload before saving, not clobber A!
+        s2.close()
+        s3 = MemorySession(s_dir, session_id="shared-c1")
+        try:
+            assert "A" in s3.context.board and s3.context.board["A"].title == "note A"
+        finally:
+            s3.close()
+    finally:
+        s1.close()
+
+    # C2: Failed _save_state (ENOSPC) must rollback and NEVER emit unrecoverable C-001 stubs; stateless read_only too
+    e_c2 = EpochRefoldCore(card_min_chars=20, proactive_prune_min_reclaim_tokens=0, soft_prune_tokens=0)
+    e_c2.on_session_start("c2-enospc", data_home=str(tmp_path / "c2"))
+    msgs_c2 = [
+        u("first"),
+        {"role": "assistant", "tool_calls": [{"id": "t1", "function": {"name": "cat", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": "X" * 2000},
+        a("ok"),
+        u("second"),
+        a("ok"),
+        u("third"),
+    ]
+    e_c2._save_state = lambda: False  # simulate ENOSPC
+    pruned_c2, cnt_c2 = e_c2.prune_tool_results_only(msgs_c2)
+    assert cnt_c2 == 0 and pruned_c2 is msgs_c2 and not e_c2.cards
+
+    # C2 stateless read_only with session_id must NOT create unpersisted stubs
+    e_ro = EpochRefoldCore(read_only=True, card_min_chars=20, proactive_prune_min_reclaim_tokens=0, soft_prune_tokens=0)
+    e_ro.on_session_start("c2-ro", data_home=str(tmp_path / "c2"))
+    pruned_ro, cnt_ro = e_ro.prune_tool_results_only(msgs_c2)
+    assert cnt_ro == 0 and pruned_ro is msgs_c2 and not e_ro.cards
+
+    # M2: Distinct board keys S:port and port in session S must NOT supersede each other
+    g = HippoGraphStore(tmp_path / "m2.db", use_fts=True)
+    try:
+        assert g.sync_board_note("host port 8080", slot_id="S:port", session_id="S", rec_id="r_sp") == "written"
+        assert g.sync_board_note("plain port 9090", slot_id="port", session_id="S", rec_id="r_p") == "written"
+        assert g.get("r_sp")["status"] == "active"
+        assert g.get("r_p")["status"] == "active"
+
+        # M4: Delayed _reinforce with older tick must NOT move last_used_tick backwards or touch inactive rows
+        r_m4 = g.remember("monotonic tick fact", rec_id="m4_active")
+        assert r_m4["status"] == "active"
+        g.advance_turn_tick(10)
+        g._reinforce(["m4_active"], 10)
+        g._reinforce(["m4_active"], 3)
+        assert g.get("m4_active")["last_used_tick"] == 10
+        g.supersede("m4_active", status="refuted")
+        acc_before = g.get("m4_active")["access_count"]
+        g._reinforce(["m4_active"], 20)
+        assert g.get("m4_active")["access_count"] == acc_before
+        dup = g.remember("monotonic tick fact", rec_id="m4_active")
+        assert dup["duplicate"] is True and dup["status"] == "refuted"
+    finally:
+        g.close()
+
+    # M5: Writer with use_fts=False must still maintain existing records_fts for FTS readers
+    fts_db = tmp_path / "m5.db"
+    reader = HippoGraphStore(fts_db, use_fts=True)
+    writer = HippoGraphStore(fts_db, use_fts=False)
+    try:
+        writer.remember("quasar_unique_token_991 without vector", rec_id="m5_rec")
+        hits = reader.search("quasar_unique_token_991")
+        assert any(h["rec_id"] == "m5_rec" for h in hits)
+    finally:
+        writer.close()
+        reader.close()
+
+    # M6: compress(force=True) guarantees emergency tool prune even below token threshold / 35k floor
+    e_m6 = EpochRefoldCore(context_length=200_000, card_min_chars=100, prefold_warning=False)
+    m6_msgs = [
+        u("single turn 413"),
+        {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "bash", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "Z" * 5000},
+        a("done"),
+    ]
+    out_m6 = e_m6.compress(m6_msgs, current_tokens=5000, force=True)
+    assert out_m6 is not m6_msgs and "C-001" in e_m6.cards
+
+    # M7: Automatic fold must NOT enlarge context when middle is tiny vs huge board
+    e_m7 = EpochRefoldCore(context_length=200_000, prefold_warning=False)
+    for idx in range(6):
+        e_m7._tool_commit_note({"slot_id": f"BIG-{idx}", "status": "CONFIRMED", "title": f"Big fact {idx}", "summary": "S" * 300})
+    tiny_msgs = [x for j in range(5) for x in (u(f"q{j}"), a("ok"))]
+    out_m7 = e_m7.compress(tiny_msgs, current_tokens=280_000, force=False)
+    assert out_m7 is tiny_msgs and e_m7.compression_count == 0
+
+    # M8: Multimodal tool output in middle during Tier-2 fold creates card preserving non-text descriptor
+    e_m8 = EpochRefoldCore(context_length=200_000, prefold_warning=False)
+    mm_fold = [
+        u("start"),
+        {"role": "assistant", "tool_calls": [{"id": "im1", "function": {"name": "screenshot", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "im1", "content": [{"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}]},
+        a("saw image " + "w" * 2000),
+        u("turn 2"), a("reply 2 " + "w" * 2000),
+        u("turn 3"), a("reply 3"),
+        u("turn 4"), a("reply 4"),
+        u("turn 5"),
+    ]
+    folded_m8 = e_m8.compress(mm_fold, current_tokens=280_000, force=True)
+    assert folded_m8 is not mm_fold
+    assert any("image_url" in c.content and "example.test/a.png" in c.content for c in e_m8.cards.values())
+
+    # M9: Native Anthropic tool_use / tool_result must NOT be counted as real user turns
+    anth = [
+        u("Fix the router bug"),
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "tu1", "name": "read", "input": {"path": "a.py"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu1", "content": "file contents"}]},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "tu2", "name": "edit", "input": {"path": "a.py"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu2", "content": "ok"}]},
+        a("Fixed"),
+    ]
+    assert _real_user_indexes(anth) == [0]
+
+    # L1: prefetch_max_chars is a hard cap even for the first result
+    s_l1 = MemorySession(tmp_path / "l1", session_id="s-l1", prefetch_max_chars=10)
+    try:
+        s_l1.store.remember("AlphaBetaGamma very specific fact about router", category="fact")
+        assert s_l1.prefetch("AlphaBetaGamma router") == ""
+    finally:
+        s_l1.close()
+
+    # L2: Explicit fold_epoch preserves phase_summary even when middle is empty
+    e_l2 = EpochRefoldCore(context_length=200_000, prefold_warning=False)
+    e_l2._tool_fold_epoch({"phase_summary": "Completed auth audit phase"})
+    e_l2.compress([u("hi"), a("hello")], force=True)
+    assert any("Completed auth audit phase" in s for s in e_l2.phase_summaries)
+    assert e_l2._explicit_fold_pending is False
+
+    # Round 7 MEDs: on_session_reset must not resurrect old board; deepcopy works with live _l4_store; user multimodal preserved
+    import copy
+    with MemorySession(tmp_path / "r7", session_id="r7-sess") as r7:
+        r7.handle_tool_call("commit_note", {"slot_id": "OLD", "status": "CONFIRMED", "title": "old note"})
+        cloned = copy.deepcopy(r7.context)
+        assert cloned._l4_store is None and "OLD" in cloned.board
+        r7.context.on_session_reset()
+        r7.context.update_from_response({"prompt_tokens": 100})
+        assert "OLD" not in r7.context.board
+
+    e_umm = EpochRefoldCore(context_length=200_000, prefold_warning=False)
+    umm = [
+        {"role": "user", "content": [{"type": "text", "text": "Look at screenshot"}, {"type": "image_url", "image_url": {"url": "https://example.test/u.png"}}]},
+        a("analyzed " + "w" * 2000),
+        u("t2"), a("r2 " + "w" * 2000), u("t3"), a("r3"), u("t4"), a("r4"), u("t5"),
+    ]
+    e_umm.compress(umm, current_tokens=280_000, force=True)
+    assert any("example.test/u.png" in c.content for c in e_umm.cards.values())
+
+    # Round 8 MEDs: multimodal _estimate_tokens, Anthropic tool_result pruning & verbatim Tier-2 carding, legacy anon retire
+    from epoch_memory.epoch_refold import _estimate_tokens
+    assert _estimate_tokens([{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}]) >= 2000
+
+    e_anth = EpochRefoldCore(card_min_chars=50, proactive_prune_min_reclaim_tokens=0, soft_prune_tokens=0)
+    anth_heavy = [
+        u("start"),
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "tu1", "name": "bash", "input": {"cmd": "ls"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu1", "content": "H" * 3000}]},
+        a("done"), u("t2"), a("r2"), u("t3"),
+    ]
+    p_anth, c_anth = e_anth.prune_tool_results_only(anth_heavy)
+    assert c_anth == 1 and "C-001" in e_anth.cards
+    assert p_anth[2]["content"][0]["tool_use_id"] == "tu1" and "C-001" in p_anth[2]["content"][0]["content"]
+
+    g_ret = HippoGraphStore(tmp_path / "r8_ret.db", use_fts=False)
+    try:
+        g_ret.remember("legacy anon board fact", slot_id="legacy.k", category="session_board", session_id="", rec_id="l5_anon1")
+        assert g_ret.retire_board_note("legacy.k", session_id="sess-x") == "retired"
+        assert g_ret.get("l5_anon1")["status"] == "superseded"
+        # Round 9 MED-3: remember(status="refuted", slot_id=...) must refute existing active slot record
+        r_a = g_ret.remember("port is 8080", slot_id="cfg.port", status="active")
+        r_r = g_ret.remember("port is NOT 8080", slot_id="cfg.port", status="refuted")
+        assert g_ret.get(r_a["rec_id"])["status"] == "refuted" and g_ret.get(r_r["rec_id"])["status"] == "refuted"
+        # Round 10 M-1: CJK facts receive 'used' feedback grading via CJK bigrams
+        cjk_r = g_ret.remember("路由器的默认网关配置在端口八零八零", category="fact")
+        fb_cjk = g_ret.observe_turn_feedback([cjk_r["rec_id"]], "请检查默认网关配置和端口八零八零", query="网关")
+        assert fb_cjk["used"] == 1
+    finally:
+        g_ret.close()
+
+    # Round 10 M-3: Small context window (32K) scales Tier-1 prune thresholds so Tier-1 works
+    e_32k = EpochRefoldCore(context_length=32_000, card_min_chars=200)
+    m_32k = [
+        u("first"),
+        {"role": "assistant", "tool_calls": [{"id": "t1", "function": {"name": "cat", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": "L" * 25_000},
+        a("ok"), u("second"), a("ok"), u("third"),
+    ]
+    p_32k, n_32k = e_32k.prune_tool_results_only(m_32k, current_tokens=15_000)
+    assert n_32k == 1 and p_32k is not m_32k

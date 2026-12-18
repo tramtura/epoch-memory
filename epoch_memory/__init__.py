@@ -44,4 +44,4 @@ __all__ = [
     "FOLD_EPOCH_SCHEMA",
     "RELOAD_CARD_SCHEMA",
 ]
-__version__ = "0.3.1"
+__version__ = "0.3.2"

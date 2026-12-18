@@ -64,6 +64,7 @@ _W_NO_DENSE = (0.0, 0.60, 0.40)
 # ---------------------------------------------------------------------------
 
 _TOKEN_RE = re.compile(r"[^\W_][\w\-./]*", re.UNICODE)
+_CJK_RUN_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]+")
 _SPLIT_RE = re.compile(r"[_\-./]+")
 _CYRILLIC_RE = re.compile(r"[А-Яа-яЁё]")
 _STOP = frozenset(
@@ -101,6 +102,9 @@ def tokenize(text: str) -> List[str]:
             continue
         parts = [p for p in _SPLIT_RE.split(word) if len(p) >= 2 and p not in _STOP]
         out.append(_stem(word))
+        for run in _CJK_RUN_RE.findall(word):
+            if len(run) > 1:
+                out.extend(run[i : i + 2] for i in range(len(run) - 1))
         if len(parts) > 1 or (parts and parts[0] != word):
             out.extend(_stem(p) for p in parts)
     return list(dict.fromkeys(out))
@@ -190,10 +194,6 @@ def _clean_categories(exclude_categories: Any) -> Tuple[str, ...]:
         cat = exclude_categories.strip()
         return (cat,) if cat else ()
     return tuple(c.strip() for c in (exclude_categories or ()) if isinstance(c, str) and c.strip())
-
-
-def _like_escape(value: str) -> str:
-    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _fts_query(tokens: Iterable[str]) -> str:
@@ -293,6 +293,7 @@ class HippoGraphStore:
         self._dense_index: Dict[int, Tuple[List[str], Any]] = {}
         self._data_version: int = 0
 
+        self._maintain_fts = False
         if self.read_only:
             if self.db_path == ":memory:" or not Path(self.db_path).is_file():
                 # Truly read-only: never create files or directories when DB does not yet exist
@@ -310,9 +311,9 @@ class HippoGraphStore:
                     self._conn.execute("PRAGMA query_only=ON")
             else:
                 uri = Path(self.db_path).resolve().as_uri() + "?mode=ro"
-                self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False, isolation_level=None)
-                self._conn.row_factory = sqlite3.Row
                 try:
+                    self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False, isolation_level=None)
+                    self._conn.row_factory = sqlite3.Row
                     with self._lock:
                         self._conn.execute("PRAGMA query_only=ON")
                         self._conn.execute("PRAGMA busy_timeout=5000")
@@ -322,7 +323,11 @@ class HippoGraphStore:
                         self.fts_enabled = bool(use_fts and fts_row is not None)
                 except sqlite3.OperationalError:
                     # Physically read-only directory (e.g. 0555) holding a WAL DB cannot create -shm; fall back to immutable=1
-                    self._conn.close()
+                    if getattr(self, "_conn", None) is not None:
+                        try:
+                            self._conn.close()
+                        except Exception:
+                            pass
                     self._conn = sqlite3.connect(uri + "&immutable=1", uri=True, check_same_thread=False, isolation_level=None)
                     self._conn.row_factory = sqlite3.Row
                     with self._lock:
@@ -331,8 +336,8 @@ class HippoGraphStore:
                             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='records_fts'"
                         ).fetchone()
                         self.fts_enabled = bool(use_fts and fts_row is not None)
-            self._load_graph()
             self._data_version = self._read_data_version()
+            self._load_graph()
             return
 
         if self.db_path != ":memory:":
@@ -354,11 +359,13 @@ class HippoGraphStore:
             self.fts_enabled = False
             if use_fts:
                 self._init_fts()
+            else:
+                self._detect_existing_fts()
             cur_uv = self._conn.execute("PRAGMA user_version").fetchone()[0]
             if int(cur_uv) != _SCHEMA_VERSION:
                 self._conn.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
-        self._load_graph()
         self._data_version = self._read_data_version()
+        self._load_graph()
 
     def _read_data_version(self) -> int:
         if self.db_path == ":memory:":
@@ -372,48 +379,62 @@ class HippoGraphStore:
             return
         cur_ver = self._read_data_version()
         if cur_ver != self._data_version:
-            self._load_graph()
-            self._vecs.clear()
-            self._vecs_loaded = False
-            self._dense_index.clear()
+            self._resync()
             self._data_version = cur_ver
 
     # -- setup ---------------------------------------------------------------
 
     def _migrate_schema(self) -> None:
-        """Bring a v1/v2 database to v3 in place: add the ``meta`` table and the decay/tick columns, and rebuild
-        ``records`` once if its CHECK constraint predates the ``decayed`` status (SQLite cannot alter a CHECK).
-        Existing rows keep their data; legacy rows enter event time at tick 0 (nothing is lost by migrating), and
-        a v1 row's last access is back-filled from its own timestamps (human-readable metadata only)."""
-        self._conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        self._conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, '0')", (_TICK_KEY,))
-        have = {row["name"] for row in self._conn.execute("PRAGMA table_info(records)")}
-        for name, ddl in _V2_COLUMNS + _V3_COLUMNS:
-            if name not in have:
-                self._conn.execute(f"ALTER TABLE records ADD COLUMN {name} {ddl}")
-        if "last_accessed_at" not in have:
-            self._conn.execute("UPDATE records SET last_accessed_at = MAX(created_at, updated_at)")
-        if self._conn.execute(
-            r"SELECT 1 FROM records WHERE rec_id LIKE 'l5\_%' ESCAPE '\' AND category='confirmed' LIMIT 1"
-        ).fetchone():
-            self._conn.execute(
-                r"UPDATE records SET category='session_board' WHERE rec_id LIKE 'l5\_%' ESCAPE '\' AND category='confirmed'"
-            )
-        table_sql = self._conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='records'").fetchone()[0]
-        if "'decayed'" in table_sql:
-            return
+        """Bring a v1/v2 database to v3 in place under a single BEGIN IMMEDIATE transaction so concurrent openers
+        never race on ALTER TABLE ADD COLUMN or the CHECK-constraint rebuild."""
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            self._conn.execute("DROP INDEX IF EXISTS idx_records_status")
-            self._conn.execute("DROP INDEX IF EXISTS uq_records_active_slot")
-            self._conn.execute("ALTER TABLE records RENAME TO records_v1")
-            self._conn.execute(_RECORDS_DDL.strip().rstrip(";"))  # not executescript: that would COMMIT mid-rebuild
-            self._conn.execute(f"INSERT INTO records ({_RECORD_COLUMN_NAMES}) SELECT {_RECORD_COLUMN_NAMES} FROM records_v1")
-            self._conn.execute("DROP TABLE records_v1")
+            self._conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            self._conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, '0')", (_TICK_KEY,))
+            have = {row["name"] for row in self._conn.execute("PRAGMA table_info(records)")}
+            for name, ddl in _V2_COLUMNS + _V3_COLUMNS:
+                if name not in have:
+                    self._conn.execute(f"ALTER TABLE records ADD COLUMN {name} {ddl}")
+            if "last_accessed_at" not in have:
+                self._conn.execute("UPDATE records SET last_accessed_at = MAX(created_at, updated_at)")
+            if self._conn.execute(
+                r"SELECT 1 FROM records WHERE rec_id LIKE 'l5\_%' ESCAPE '\' AND category='confirmed' LIMIT 1"
+            ).fetchone():
+                self._conn.execute(
+                    r"UPDATE records SET category='session_board' WHERE rec_id LIKE 'l5\_%' ESCAPE '\' AND category='confirmed'"
+                )
+            table_sql = self._conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='records'"
+            ).fetchone()[0]
+            if "'decayed'" not in table_sql:
+                self._conn.execute("DROP INDEX IF EXISTS idx_records_status")
+                self._conn.execute("DROP INDEX IF EXISTS uq_records_active_slot")
+                self._conn.execute("ALTER TABLE records RENAME TO records_v1")
+                self._conn.execute(_RECORDS_DDL.strip().rstrip(";"))  # not executescript: that would COMMIT mid-rebuild
+                self._conn.execute(
+                    f"INSERT INTO records ({_RECORD_COLUMN_NAMES}) SELECT {_RECORD_COLUMN_NAMES} FROM records_v1"
+                )
+                self._conn.execute("DROP TABLE records_v1")
+            self._conn.execute("COMMIT")
         except BaseException:
-            self._conn.execute("ROLLBACK")
+            if self._conn.in_transaction:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
             raise
-        self._conn.execute("COMMIT")
+
+    def _detect_existing_fts(self) -> None:
+        """Keep an existing ``records_fts`` table in sync on writes even when this instance searches without FTS."""
+        if not self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='records_fts'"
+        ).fetchone():
+            return
+        try:
+            self._conn.execute("SELECT 1 FROM records_fts LIMIT 1").fetchone()
+            self._maintain_fts = True
+        except sqlite3.OperationalError:
+            self._maintain_fts = False
 
     def _init_fts(self) -> None:
         try:
@@ -422,6 +443,7 @@ class HippoGraphStore:
             logger.info("hippograph: FTS5 unavailable (%s); using Python BM25 fallback", exc)
             return
         self.fts_enabled = True
+        self._maintain_fts = True
         # Self-heal an index that diverged from records (e.g. a database written while FTS5 was missing).
         n_rec = self._conn.execute("SELECT COUNT(*) FROM records").fetchone()[0]
         n_fts = self._conn.execute("SELECT COUNT(*) FROM records_fts").fetchone()[0]
@@ -434,8 +456,6 @@ class HippoGraphStore:
 
     def _resync(self) -> None:
         """Drop every cache derived from the tables (after a rolled-back write the caches may be ahead of the DB)."""
-        self._rec_ents.clear()
-        self._ent_recs.clear()
         self._vecs.clear()
         self._vecs_loaded = False
         self._dense_index.clear()
@@ -465,7 +485,7 @@ class HippoGraphStore:
                     del self._ent_recs[ent]
 
     def _fts_insert(self, rec_id: str, title: str, text: str, entities: Sequence[str]) -> None:
-        if self.fts_enabled:
+        if self._maintain_fts:
             self._conn.execute(
                 "INSERT INTO records_fts (rec_id, title, text, entities) VALUES (?,?,?,?)",
                 (rec_id, " ".join(tokenize(title)), " ".join(tokenize(text)), " ".join(tokenize(" ".join(entities)))))
@@ -477,13 +497,20 @@ class HippoGraphStore:
             try:
                 self._sync_external_changes()
                 yield self._conn
+                self._conn.execute("COMMIT")
             except BaseException:
-                self._conn.execute("ROLLBACK")
-                self._resync()
-                self._data_version = self._read_data_version()
+                if self._conn.in_transaction:
+                    try:
+                        self._conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                try:
+                    ver = self._read_data_version()
+                    self._resync()
+                    self._data_version = ver
+                except Exception as resync_exc:  # noqa: BLE001 - never mask original DB error
+                    logger.debug("hippograph rollback resync failed: %s", resync_exc)
                 raise
-            self._conn.execute("COMMIT")
-            self._data_version = self._read_data_version()
 
     def close(self) -> None:
         with self._lock:
@@ -515,9 +542,52 @@ class HippoGraphStore:
 
     def _foreign_slot_taken(self, slot_id: str, sid: str) -> bool:
         return self._conn.execute(
-            "SELECT 1 FROM records WHERE slot_id=? AND status='active' AND session_id!='' AND session_id!=? LIMIT 1",
+            "SELECT 1 FROM records WHERE slot_id=? AND status='active' "
+            "AND (category!='session_board' OR (session_id!='' AND session_id!=?)) LIMIT 1",
             (slot_id, sid),
         ).fetchone() is not None
+
+    @staticmethod
+    def _board_slot_keys(slot_id: str, sid: str) -> Tuple[str, str, Tuple[str, ...]]:
+        key_hash = hashlib.sha1(f"{sid}|{slot_id}".encode("utf-8")).hexdigest()[:16]
+        board_slot = f"b:{key_hash}"
+        rec_prefix = f"{board_slot}#r:"
+        cand_slots = tuple(dict.fromkeys((slot_id, board_slot)))
+        return board_slot, rec_prefix, cand_slots
+
+    def _active_board_rows(self, slot_id: str, sid: str, l4_slot: str = "") -> List[sqlite3.Row]:
+        board_slot, rec_prefix, cand_slots = self._board_slot_keys(slot_id, sid)
+        marks = ",".join("?" * len(cand_slots))
+        if l4_slot:
+            return self._conn.execute(
+                f"SELECT rec_id, pinned FROM records WHERE status='active' AND category='session_board' AND "
+                f"(((slot_id IN ({marks}) OR substr(slot_id, 1, ?) = ?) AND session_id=?) "
+                f"OR (slot_id=? AND session_id=''))",
+                (*cand_slots, len(rec_prefix), rec_prefix, sid, l4_slot),
+            ).fetchall()
+        return self._conn.execute(
+            f"SELECT rec_id, pinned FROM records WHERE status='active' AND category='session_board' AND "
+            f"(((slot_id IN ({marks}) OR substr(slot_id, 1, ?) = ?) AND session_id=?) "
+            f"OR (slot_id IN ({marks}) AND session_id=''))",
+            (*cand_slots, len(rec_prefix), rec_prefix, sid, *cand_slots),
+        ).fetchall()
+
+    def retire_board_note(self, slot_id: str, *, session_id: str = "", reason: str = "downgraded to hypothesis") -> str:
+        """Retire every active L4 ``session_board`` record for ``(session_id, slot_id)`` under BEGIN IMMEDIATE."""
+        slot_id = (slot_id or "").strip()
+        if not slot_id:
+            return "none"
+        sid = (session_id or "").strip() or "_anon"
+        with self._tx():
+            rows = self._active_board_rows(slot_id, sid)
+            if not rows:
+                return "none"
+            if any(int(r["pinned"] or 0) == 1 for r in rows):
+                return "pinned"
+            now = self._clock()
+            for r in rows:
+                self._mark(r["rec_id"], SUPERSEDED, None, reason, now)
+            return "retired"
 
     def sync_board_note(
         self,
@@ -542,33 +612,25 @@ class HippoGraphStore:
         location = (location or "").strip()
         rec_id = (rec_id or "").strip() or f"l5_{uuid.uuid4().hex[:16]}"
         sid = (session_id or "").strip() or "_anon"
-        prefix = f"{sid}:"
-        ns_slot = slot_id if slot_id.startswith(prefix) else f"{prefix}{slot_id}"
-        own_slots = tuple(dict.fromkeys((slot_id, ns_slot)))
-        with self._lock:
-            if self._conn.execute("SELECT 1 FROM records WHERE rec_id=?", (rec_id,)).fetchone():
-                return "exists"
+        board_slot, rec_prefix, _ = self._board_slot_keys(slot_id, sid)
+        expected_status = REFUTED if refuted else ACTIVE
         vec = self.embedder.embed(content) if self.embedder is not None else []
         with self._tx():
-            if self._conn.execute("SELECT 1 FROM records WHERE rec_id=?", (rec_id,)).fetchone():
-                return "exists"
-            own_ns = self._conn.execute(
-                "SELECT 1 FROM records WHERE slot_id=? AND status='active' AND session_id=? LIMIT 1",
-                (ns_slot, sid),
+            ex = self._conn.execute("SELECT status FROM records WHERE rec_id=?", (rec_id,)).fetchone()
+            if ex is not None:
+                if ex["status"] == expected_status:
+                    return "exists"
+                rec_id = f"{rec_id}_{uuid.uuid4().hex[:6]}"
+            own_board = self._conn.execute(
+                "SELECT 1 FROM records WHERE (slot_id=? OR substr(slot_id, 1, ?) = ?) "
+                "AND status='active' AND category='session_board' AND session_id=? LIMIT 1",
+                (board_slot, len(rec_prefix), rec_prefix, sid),
             ).fetchone()
-            l4_slot = ns_slot if (self._foreign_slot_taken(slot_id, sid) or own_ns) else slot_id
-            if self._foreign_slot_taken(l4_slot, sid):
-                digest = hashlib.sha1(f"{sid}|{slot_id}".encode("utf-8")).hexdigest()[:8]
-                alt_slot = f"{ns_slot}#{digest}"
-                l4_slot = f"{ns_slot}#{rec_id}" if self._foreign_slot_taken(alt_slot, sid) else alt_slot
-            marks = ",".join("?" * len(own_slots))
-            ns_like = f"{_like_escape(ns_slot)}#%"
-            rows = self._conn.execute(
-                f"SELECT rec_id, pinned FROM records WHERE status='active' AND "
-                f"(((slot_id IN ({marks}) OR slot_id LIKE ? ESCAPE '\\') AND session_id=?) "
-                f"OR (slot_id=? AND session_id=''))",
-                (*own_slots, ns_like, sid, l4_slot),
-            ).fetchall()
+            if self._foreign_slot_taken(slot_id, sid) or own_board:
+                l4_slot = f"{rec_prefix}{rec_id}" if self._foreign_slot_taken(board_slot, sid) else board_slot
+            else:
+                l4_slot = slot_id
+            rows = self._active_board_rows(slot_id, sid, l4_slot)
             if any(int(r["pinned"] or 0) == 1 for r in rows):
                 return "pinned"
             now = self._clock()
@@ -595,17 +657,24 @@ class HippoGraphStore:
                 session_id: str, rec_id: str, vec: Sequence[float], pinned: bool = False,
                 evidence: Optional[Sequence[str]] = None, apply_interference: bool = True) -> Dict[str, Any]:
         rec_id = rec_id or f"h{uuid.uuid4().hex[:12]}"
-        if self._conn.execute("SELECT 1 FROM records WHERE rec_id=?", (rec_id,)).fetchone():
-            return {"rec_id": rec_id, "superseded": [], "duplicate": True}
+        existing = self._conn.execute("SELECT status FROM records WHERE rec_id=?", (rec_id,)).fetchone()
+        if existing is not None:
+            return {"rec_id": rec_id, "superseded": [], "duplicate": True, "status": existing["status"]}
         now = self._clock()
         title = (title or content.splitlines()[0])[:120].strip()
         entities = extract_entities(f"{title}\n{content}")
         superseded: List[str] = []
-        if status == ACTIVE and slot_id:
+        if status in (ACTIVE, REFUTED) and slot_id:
+            old_status = REFUTED if status == REFUTED else SUPERSEDED
+            old_reason = "refuted by newer version of slot" if status == REFUTED else "replaced by newer version of slot"
             for row in self._conn.execute(
-                    "SELECT rec_id FROM records WHERE slot_id=? AND status='active'", (slot_id,)).fetchall():
-                self._mark(row["rec_id"], SUPERSEDED, rec_id, "replaced by newer version of slot", now)
+                    "SELECT rec_id FROM records WHERE slot_id=? AND status='active' "
+                    "AND (category!='session_board' OR session_id='' OR session_id=?)",
+                    (slot_id, session_id)).fetchall():
+                self._mark(row["rec_id"], old_status, rec_id, old_reason, now)
                 superseded.append(row["rec_id"])
+            if status == ACTIVE and self._conn.execute("SELECT 1 FROM records WHERE slot_id=? AND status='active' LIMIT 1", (slot_id,)).fetchone():
+                raise ValueError(f"slot '{slot_id}' is held by another session's board note")
         blob = _pack(vec)
         tick = self.current_tick()
         self._conn.execute(
@@ -628,7 +697,7 @@ class HippoGraphStore:
             if unpacked is not None:
                 self._vecs[rec_id] = unpacked
             self._dense_index.clear()
-        return {"rec_id": rec_id, "superseded": superseded, "duplicate": False}
+        return {"rec_id": rec_id, "superseded": superseded, "duplicate": False, "status": status}
 
     def _apply_domain_interference(self, new_rec_id: str, entities: Sequence[str]) -> None:
         """Local forgetting pressure: every other unpinned ACTIVE record sharing >= 1 entity with the new one ages by
@@ -669,8 +738,9 @@ class HippoGraphStore:
         with self._tx():
             row = self._conn.execute(
                 "SELECT rec_id, slot_id, title, text, category, location, pinned, evidence_json FROM records "
-                "WHERE (rec_id=? OR (slot_id=? AND slot_id!='')) AND status='active' "
-                "ORDER BY (rec_id=?) DESC LIMIT 1", (target, target, target)).fetchone()
+                "WHERE (rec_id=? OR (slot_id=? AND slot_id!='')) "
+                "AND (category!='session_board' OR session_id='' OR session_id=?) AND status='active' "
+                "ORDER BY (rec_id=?) DESC LIMIT 1", (target, target, session_id, target)).fetchone()
             if row is None:
                 raise KeyError(f"no active record or slot '{target}'")
             result: Dict[str, Any] = {"rec_id": row["rec_id"], "status": status, "replacement": None}
@@ -690,7 +760,9 @@ class HippoGraphStore:
                                    evidence=json.loads(row["evidence_json"] or "[]"))
                 replacement_id = new["rec_id"]
                 result["replacement"] = replacement_id
-            self._mark(row["rec_id"], status, replacement_id, reason, self._clock())
+                self._conn.execute("UPDATE records SET superseded_by=? WHERE rec_id=?", (replacement_id, row["rec_id"]))
+            else:
+                self._mark(row["rec_id"], status, None, reason, self._clock())
         return result
 
     # -- reads ---------------------------------------------------------------
@@ -741,8 +813,9 @@ class HippoGraphStore:
                 }
             lexical = self._lexical(q_tokens, include_inactive, exclude_categories=exclude_cats) if q_tokens else {}
             dense = self._dense(query_vec or (), include_inactive, excluded_ids=excluded_ids)
-            q_ents = set(extract_entities(query)) | {
-                t for t in q_tokens if self._entity_has_visible(t, excluded_ids)
+            q_ents = {
+                e for e in (set(extract_entities(query)) | set(q_tokens))
+                if self._entity_has_visible(e, excluded_ids)
             }
             # In pure semantic/CJK recall (no lexical hits and no query entities), avoid self-seeding PPR from
             # dense hits so an entity-bearing weak hit cannot outrank a high-cosine entity-free exact match.
@@ -789,8 +862,10 @@ class HippoGraphStore:
             hits = [h for h in hits if h["score"] >= min_score]
         hits.sort(key=lambda h: (-h["score"], h["rec_id"]))
         hits = hits[:limit]
-        if reinforce and not include_inactive:
-            self._reinforce([h["rec_id"] for h in hits], tick)
+        if reinforce and not include_inactive and not self.read_only:
+            reinforce_ids = [h["rec_id"] for h in hits if h.get("category") != "session_board"]
+            if reinforce_ids:
+                self._reinforce(reinforce_ids, tick)
         return hits
 
     # -- event clock ------------------------------------------------------------------
@@ -844,8 +919,9 @@ class HippoGraphStore:
 
     def _mark_used(self, rec_ids: Iterable[str], tick: int) -> None:
         self._conn.executemany(
-            "UPDATE records SET access_count = access_count + 1, last_used_tick = ?, domain_ticks = 0.0, "
-            "ignored_streak = 0, last_accessed_at = ? WHERE rec_id = ?",
+            "UPDATE records SET access_count = access_count + 1, last_used_tick = MAX(last_used_tick, ?), "
+            "domain_ticks = 0.0, ignored_streak = 0, last_accessed_at = MAX(last_accessed_at, ?) "
+            "WHERE rec_id = ? AND status = 'active'",
             [(tick, self._clock(), rid) for rid in rec_ids])
 
     def observe_turn_feedback(self, injected_rec_ids: List[str], assistant_text: str, *,
@@ -855,16 +931,15 @@ class HippoGraphStore:
         false reinforcement when the assistant merely echoes the user's topic while ignoring an irrelevant memory."""
         counts = {"used": 0, "ignored": 0}
         ids = list(dict.fromkeys(injected_rec_ids or []))
-        if not ids:
+        if not ids or not (assistant_text or "").strip():
             return counts
         text = (assistant_text or "").lower()
-        words = set(re.findall(r"\w+", text.replace("ё", "е")))
+        words = self._feedback_words(text)
         q_low = (query or "").lower()
-        q_words = set(re.findall(r"\w+", q_low.replace("ё", "е")))
+        q_words = self._feedback_words(q_low)
         q_ents = set(extract_entities(query))
         cur = self.current_tick() if current_tick is None else int(current_tick)
         with self._tx():
-            self._sync_external_changes()
             rows = self._fetch_candidates(ids, include_inactive=False)
             used: List[str] = []
             ignored: List[str] = []
@@ -880,8 +955,18 @@ class HippoGraphStore:
         return counts
 
     @staticmethod
+    def _feedback_words(text: str) -> Set[str]:
+        low = (text or "").lower().replace("ё", "е")
+        words = set(re.findall(r"\w+", low))
+        for run in _CJK_RUN_RE.findall(low):
+            if len(run) >= 2:
+                words.update(run[i : i + 2] for i in range(len(run) - 1))
+        return words
+
+    @staticmethod
     def _contains_token(text: str, token: str) -> bool:
-        return bool(token) and bool(re.search(rf"(?<!\w){re.escape(token)}(?!\w)", text))
+        tok = (token or "").replace("ё", "е")
+        return bool(tok) and bool(re.search(rf"(?<!\w){re.escape(tok)}(?!\w)", text.replace("ё", "е")))
 
     @classmethod
     def _was_used(cls, row: sqlite3.Row, text: str, words: set,
@@ -895,8 +980,10 @@ class HippoGraphStore:
         novel_ents = [e for e in all_ents if e not in q_ents and e not in q_words]
         if novel_ents and any(cls._contains_token(text, ent) for ent in novel_ents):
             return True
-        all_markers = {w for w in re.findall(r"\w+", f"{row['title']} {row['text']}".lower().replace("ё", "е"))
-                       if len(w) >= _MIN_FEEDBACK_WORD_CHARS and w not in _STOP}
+        all_markers = {
+            w for w in cls._feedback_words(f"{row['title']} {row['text']}")
+            if (len(w) >= _MIN_FEEDBACK_WORD_CHARS or _CJK_RUN_RE.fullmatch(w)) and w not in _STOP
+        }
         novel_markers = all_markers - q_words
         novel_hits = novel_markers & words
         if len(novel_hits) >= 2:
@@ -1102,14 +1189,18 @@ class HippoGraphStore:
             pairs = ((rid, sum(a * b for a, b in zip(self._vecs[rid], query_vec))) for rid in ids)
         floor = self.dense_min_cosine
         excl = excluded_ids or ()
+        active_ids: Optional[Set[str]] = None
+        if not include_inactive:
+            active_ids = {r[0] for r in self._conn.execute("SELECT rec_id FROM records WHERE status='active'")}
         kept = sorted(
-            ((rid, s) for rid, s in pairs if s >= floor and rid not in excl),
+            (
+                (rid, s)
+                for rid, s in pairs
+                if s >= floor and rid not in excl and (active_ids is None or rid in active_ids)
+            ),
             key=lambda kv: -kv[1],
-        )[: n * 2]
-        if not include_inactive and kept:  # keep the dense top-n ACTIVE-only so inactive ones can't crowd it out
-            alive = self._fetch_candidates([rid for rid, _ in kept], False)
-            kept = [(rid, s) for rid, s in kept if rid in alive]
-        return {rid: min(1.0, s) for rid, s in kept[:n]}
+        )[:n]
+        return {rid: min(1.0, s) for rid, s in kept}
 
     # entity graph PPR ---------------------------------------------------------
 
@@ -1190,6 +1281,7 @@ class HippoGraphStore:
         frontier = list(seeds)
         for _ in range(3):
             nxt: List[str] = []
+            seen_nxt: Set[str] = set()
             for node in frontier:
                 if node in adjacency:
                     continue
@@ -1200,11 +1292,16 @@ class HippoGraphStore:
                 else:
                     neighbours = [f"E:{e}" for e in sorted(self._rec_ents.get(node[2:], ()))]
                 adjacency[node] = neighbours
-                nxt.extend(neighbours)
-            frontier = nxt
-            if len(adjacency) >= _PPR_MAX_NODES:
+                for nb in neighbours:
+                    if nb not in adjacency and nb not in seen_nxt:
+                        seen_nxt.add(nb)
+                        nxt.append(nb)
+            frontier = nxt[: max(0, _PPR_MAX_NODES - len(adjacency))]
+            if len(adjacency) >= _PPR_MAX_NODES or not frontier:
                 break
         for node in frontier:  # frontier leaves keep an (empty) entry so mass can land on them
+            if len(adjacency) >= _PPR_MAX_NODES:
+                break
             adjacency.setdefault(node, [])
         for node, neighbours in list(adjacency.items()):  # undirected, restricted to the subgraph
             adjacency[node] = [nb for nb in neighbours if nb in adjacency]

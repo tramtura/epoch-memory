@@ -19,9 +19,20 @@ import logging
 import os
 import re
 import tempfile
-from dataclasses import asdict, dataclass
+import threading
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # Windows
+    _fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt as _msvcrt
+except ImportError:  # POSIX
+    _msvcrt = None  # type: ignore[assignment]
 
 class ContextEngine:
     """Minimal standalone base class (zero harness dependencies)."""
@@ -179,11 +190,24 @@ def _extract_user_content_text(content: Any) -> str:
     return ""
 
 
+def _is_tool_result_msg(message: Any) -> bool:
+    if not isinstance(message, dict):
+        return False
+    if message.get("role") == "tool":
+        return True
+    if message.get("role") == "user":
+        content = message.get("content")
+        return isinstance(content, list) and bool(content) and all(
+            isinstance(b, dict) and b.get("type") == "tool_result" for b in content
+        )
+    return False
+
+
 def _inspect_user_turn(
     msg: Any,
     predicate: Optional[Callable[[Dict[str, Any]], bool]] = None,
 ) -> Tuple[str, str]:
-    if not isinstance(msg, dict) or msg.get("role") != "user":
+    if not isinstance(msg, dict) or msg.get("role") != "user" or _is_tool_result_msg(msg):
         return "non_user", ""
     content = msg.get("content")
     has_non_text = isinstance(content, list) and any(
@@ -253,19 +277,50 @@ def _text_of(content: Any) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return "\n".join(b["text"] for b in content if isinstance(b, dict) and isinstance(b.get("text"), str))
+        parts: List[str] = []
+        for b in content:
+            if not isinstance(b, dict):
+                continue
+            if isinstance(b.get("text"), str):
+                parts.append(b["text"])
+            elif b.get("type") == "tool_result":
+                sub = _text_of(b.get("content"))
+                if sub:
+                    parts.append(sub)
+        return "\n".join(parts)
     return "" if content is None else str(content)
 
 
 def _has_tool_calls(message: Dict[str, Any]) -> bool:
-    return message.get("role") == "assistant" and bool(message.get("tool_calls"))
+    if message.get("role") != "assistant":
+        return False
+    if message.get("tool_calls"):
+        return True
+    content = message.get("content")
+    return isinstance(content, list) and any(
+        isinstance(b, dict) and b.get("type") == "tool_use" for b in content
+    )
+
+
+def _iter_tool_calls(message: Dict[str, Any]) -> List[Dict[str, Any]]:
+    tcs = [tc for tc in (message.get("tool_calls") or []) if isinstance(tc, dict)]
+    if tcs:
+        return tcs
+    content = message.get("content")
+    if isinstance(content, list):
+        return [
+            {"id": b.get("id", ""), "function": {"name": b.get("name", "tool"), "arguments": b.get("input", {})}}
+            for b in content
+            if isinstance(b, dict) and b.get("type") == "tool_use"
+        ]
+    return []
 
 
 def _txn_end(msgs: List[Dict[str, Any]], i: int) -> int:
     """Index just past the tool transaction starting at ``i`` (an assistant(tool_calls) owns its tool replies)."""
     if _has_tool_calls(msgs[i]):
         j = i + 1
-        while j < len(msgs) and msgs[j].get("role") == "tool":
+        while j < len(msgs) and _is_tool_result_msg(msgs[j]):
             j += 1
         return j
     return i + 1
@@ -274,7 +329,7 @@ def _txn_end(msgs: List[Dict[str, Any]], i: int) -> int:
 def _txn_start(msgs: List[Dict[str, Any]], i: int) -> int:
     """Smallest boundary index <= ``i``: never leave ``i`` on a tool reply separated from its assistant."""
     i = min(i, len(msgs))
-    while 0 < i < len(msgs) and msgs[i].get("role") == "tool":
+    while 0 < i < len(msgs) and _is_tool_result_msg(msgs[i]):
         i -= 1
     return i
 
@@ -389,16 +444,47 @@ RELOAD_CARD_SCHEMA = {
 }
 
 
-def _real_user_indexes(msgs: List[Dict[str, Any]]) -> List[int]:
-    return [i for i, m in enumerate(msgs) if m.get("role") == "user" and not _is_standalone_bridge(m)]
+def _real_user_indexes(
+    msgs: List[Dict[str, Any]],
+    synthetic_fn: Optional[Callable[[Dict[str, Any]], bool]] = None,
+) -> List[int]:
+    return [
+        i for i, m in enumerate(msgs)
+        if not _is_standalone_bridge(m) and _inspect_user_turn(m, synthetic_fn)[0] == ""
+    ]
+
+
+def _replace_tool_text(content: Any, stub: str) -> Any:
+    """Replace only text blocks with a card stub while preserving multimodal non-text blocks (e.g. images)."""
+    if isinstance(content, list):
+        non_text = [b for b in content if isinstance(b, dict) and b.get("type") not in ("text", "input_text", None)]
+        if non_text:
+            return [{"type": "text", "text": stub}, *non_text]
+    return stub
+
+
+def _count_multimodal_blocks(content: Any) -> int:
+    if not isinstance(content, list):
+        return 0
+    count = 0
+    for b in content:
+        if not isinstance(b, dict):
+            continue
+        btype = b.get("type")
+        if btype == "tool_result":
+            count += _count_multimodal_blocks(b.get("content"))
+        elif isinstance(btype, str) and btype not in ("text", "input_text", "tool_use"):
+            count += 1
+    return count
 
 
 def _estimate_tokens(msgs: List[Dict[str, Any]]) -> int:
     """Rough token count (chars / 3, the conservative ratio for code/logs) used when no provider usage is known."""
     chars = 0
     for m in msgs:
-        chars += len(_text_of(m.get("content"))) + 16
-        for tc in m.get("tool_calls") or []:
+        raw = m.get("content")
+        chars += len(_text_of(raw)) + 16 + 6000 * _count_multimodal_blocks(raw)
+        for tc in _iter_tool_calls(m):
             fn = tc.get("function", {}) if isinstance(tc, dict) else {}
             chars += len(str(fn.get("arguments", "")))
     return chars // 3
@@ -447,6 +533,10 @@ class EpochRefoldContextEngine(ContextEngine):
         self._effective_hard_ceiling = self.config_hard
         self.threshold_tokens = self._effective_hwm if self.prefold_warning else self._effective_hard_ceiling
         self.session_id = ""
+        self._l4_store: Any = None
+        self._state_sig: Optional[Tuple[int, int]] = None
+        self._lock_depth = 0
+        self._thread_lock = threading.RLock()
         self._reset_epoch_state()
         if self.context_length > 0:
             self.update_model("", self.context_length)
@@ -472,6 +562,20 @@ class EpochRefoldContextEngine(ContextEngine):
         self._warn_sent_in_epoch = False
         self._responses_seen = 0
         self._warn_at_response = 0
+        self._state_sig = None
+
+    def __getstate__(self) -> Dict[str, Any]:
+        state = dict(self.__dict__)
+        state.pop("_thread_lock", None)
+        state.pop("_l4_store", None)
+        state["_lock_depth"] = 0
+        return state
+
+    def __setstate__(self, state: Dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._thread_lock = threading.RLock()
+        self._l4_store = None
+        self._lock_depth = 0
 
     # -- thresholds ------------------------------------------------------------
 
@@ -491,11 +595,14 @@ class EpochRefoldContextEngine(ContextEngine):
             self.threshold_percent = active_threshold / context_length
 
     def update_from_response(self, usage: Dict[str, Any]) -> None:
-        self.last_prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
-        self.last_completion_tokens = int(usage.get("completion_tokens", 0) or 0)
-        self.last_total_tokens = int(usage.get("total_tokens", 0) or 0)
-        self._responses_seen += 1
-        self._save_state()
+        with self._state_lock():
+            self._reload_if_changed()
+            self.last_prompt_tokens = int(usage.get("prompt_tokens", 0) or 0)
+            self.last_completion_tokens = int(usage.get("completion_tokens", 0) or 0)
+            self.last_total_tokens = int(usage.get("total_tokens", 0) or 0)
+            self._responses_seen += 1
+            if self.last_prompt_tokens >= self._effective_hwm or self._warn_sent_in_epoch:
+                self._save_state()
 
     def should_compress(self, prompt_tokens: Optional[int] = None) -> bool:
         tokens = self.last_prompt_tokens if prompt_tokens is None else prompt_tokens
@@ -518,12 +625,14 @@ class EpochRefoldContextEngine(ContextEngine):
         transcript is never touched and the reminder rides the tail, so the cached prefix stays intact."""
         if not self.prefold_warning:
             return None
-        if (self._warn_sent_in_epoch or not request_messages
-                or not (self._effective_hwm <= self.last_prompt_tokens < self._effective_hard_ceiling)):
-            return None
-        self._warn_sent_in_epoch = True
-        self._warn_at_response = self._responses_seen
-        self._save_state()
+        with self._state_lock():
+            self._reload_if_changed()
+            if (self._warn_sent_in_epoch or not request_messages
+                    or not (self._effective_hwm <= self.last_prompt_tokens < self._effective_hard_ceiling)):
+                return None
+            self._warn_sent_in_epoch = True
+            self._warn_at_response = self._responses_seen
+            self._save_state()
         out = list(request_messages)
         last = out[-1]
         if last.get("role") == "user":  # strict alternation: fold into the final user turn instead of adding a second one
@@ -534,64 +643,136 @@ class EpochRefoldContextEngine(ContextEngine):
 
     # -- Tier 1: demand-driven eviction of dead tool outputs -------------------------
 
-    def _prune_plan(self, messages: List[Dict[str, Any]], current_tokens: Optional[int]) -> Tuple[List[int], int]:
-        """Indexes of heavy, not-yet-carded tool outputs strictly before the protected user turns, and the
-        estimated tokens reclaiming them would free."""
-        user_idxs = _real_user_indexes(messages)
-        if not user_idxs:
-            return [], 0
-        turns = self.protected_user_turns_for_prune
-        if current_tokens is not None and current_tokens > self._effective_hard_ceiling * 0.85:
-            turns = 1  # emergency: only the current turn stays sacred
-        boundary = user_idxs[-min(turns, len(user_idxs))]
+    def _prune_plan(
+        self,
+        messages: List[Dict[str, Any]],
+        current_tokens: Optional[int],
+        *,
+        include_current_turn: bool = False,
+    ) -> Tuple[List[int], int]:
+        """Indexes of heavy, not-yet-carded tool outputs strictly before the protected user turns (or across all
+        turns when ``include_current_turn=True`` for emergency single-turn overflow), and reclaimable tokens."""
+        if include_current_turn:
+            boundary = len(messages)
+        else:
+            user_idxs = _real_user_indexes(messages, self._synthetic_user_fn)
+            if not user_idxs:
+                return [], 0
+            turns = self.protected_user_turns_for_prune
+            if current_tokens is not None and current_tokens > self._effective_hard_ceiling * 0.85:
+                turns = 1  # emergency: only the current turn stays sacred
+            boundary = user_idxs[-min(turns, len(user_idxs))]
         indexes: List[int] = []
         excess_chars = 0
         for i in range(boundary):
             m = messages[i]
-            if m.get("role") != "tool":
+            if not _is_tool_result_msg(m):
                 continue
-            text = _text_of(m.get("content"))
-            if len(text) < self.card_min_chars or _is_card_stub(text):
-                continue
-            indexes.append(i)
-            excess_chars += len(text) - _STUB_OVERHEAD_CHARS
+            if m.get("role") == "tool":
+                text = _text_of(m.get("content"))
+                if len(text) < self.card_min_chars or _is_card_stub(text):
+                    continue
+                indexes.append(i)
+                excess_chars += len(text) - _STUB_OVERHEAD_CHARS
+            else:
+                gain = sum(
+                    len(_text_of(b.get("content"))) - _STUB_OVERHEAD_CHARS
+                    for b in m["content"]
+                    if isinstance(b, dict) and b.get("type") == "tool_result"
+                    and len(_text_of(b.get("content"))) >= self.card_min_chars
+                    and not _is_card_stub(_text_of(b.get("content")))
+                )
+                if gain > 0:
+                    indexes.append(i)
+                    excess_chars += gain
         return indexes, max(0, excess_chars) // 3
 
-    def prune_tool_results_only(self, messages: List[Dict[str, Any]],
-                                current_tokens: Optional[int] = None) -> Tuple[List[Dict[str, Any]], int]:
+    def prune_tool_results_only(
+        self,
+        messages: List[Dict[str, Any]],
+        current_tokens: Optional[int] = None,
+        *,
+        include_current_turn: bool = False,
+        force: bool = False,
+    ) -> Tuple[List[Dict[str, Any]], int]:
         """Move dead heavy tool outputs of past turns into ``C-NNN`` cards. Everything from the previous user turn
-        on, and every user/assistant message, is untouched. No-op returns the SAME list object; otherwise a NEW
-        list whose evicted rows are shallow copies (``_db_persisted`` and other metadata survive)."""
-        indexes, reclaimable = self._prune_plan(messages, current_tokens)
-        if not indexes or reclaimable < self.proactive_prune_min_reclaim_tokens:
-            return messages, 0
-        if (current_tokens is not None and current_tokens < self.soft_prune_tokens
-                and reclaimable < _SOFT_PRUNE_RECLAIM_FLOOR):
-            return messages, 0
-        titles = self._tool_titles(messages)
-        known = {c.digest: c for c in self.cards.values()}
-        keep_digests = {
-            hashlib.sha1(_text_of(messages[i].get("content")).encode("utf-8", "ignore")).hexdigest()
-            for i in indexes
-        }
-        out = list(messages)
-        for i in indexes:
-            m = messages[i]
-            text = _text_of(m.get("content"))
-            card = self._card_for(
-                text, titles.get(m.get("tool_call_id", ""), m.get("name") or "tool"), known, keep_digests=keep_digests
-            )
-            out[i] = {**m, "content": _card_stub(card, len(text))}
-        self._save_state()
-        return out, len(indexes)
+        on, and every user/assistant message, is untouched unless ``include_current_turn=True``. No-op returns the
+        SAME list object; otherwise a NEW list whose evicted rows are shallow copies."""
+        if self.read_only and self.session_id:
+            return messages, 0  # stateless read-only sessions must not emit unpersisted C-NNN stubs
+        with self._state_lock():
+            self._reload_if_changed()
+            indexes, reclaimable = self._prune_plan(messages, current_tokens, include_current_turn=include_current_turn)
+            if not indexes:
+                return messages, 0
+            if not force:
+                soft_limit = min(self.soft_prune_tokens, max(1, self._effective_hard_ceiling // 2))
+                min_reclaim = min(self.proactive_prune_min_reclaim_tokens, max(0, soft_limit // 2))
+                floor = min(_SOFT_PRUNE_RECLAIM_FLOOR, max(1, int(soft_limit * 0.55)))
+                if reclaimable < min_reclaim:
+                    return messages, 0
+                if current_tokens is not None and current_tokens < soft_limit and reclaimable < floor:
+                    return messages, 0
+            snap = self._snapshot_state()
+            titles = self._tool_titles(messages)
+            known = {c.digest: c for c in self.cards.values()}
+            keep_digests = set()
+            for i in indexes:
+                m = messages[i]
+                if m.get("role") == "tool":
+                    keep_digests.add(hashlib.sha1(_text_of(m.get("content")).encode("utf-8", "ignore")).hexdigest())
+                else:
+                    for b in m["content"]:
+                        if isinstance(b, dict) and b.get("type") == "tool_result":
+                            bt = _text_of(b.get("content"))
+                            if len(bt) >= self.card_min_chars and not _is_card_stub(bt):
+                                keep_digests.add(hashlib.sha1(bt.encode("utf-8", "ignore")).hexdigest())
+            keep_ids = self._referenced_card_ids(messages)
+            out = list(messages)
+            for i in indexes:
+                m = messages[i]
+                if m.get("role") == "tool":
+                    text = _text_of(m.get("content"))
+                    card = self._card_for(
+                        text, titles.get(m.get("tool_call_id", ""), m.get("name") or "tool"), known,
+                        keep_digests=keep_digests, keep_ids=keep_ids,
+                    )
+                    out[i] = {**m, "content": _replace_tool_text(m.get("content"), _card_stub(card, len(text)))}
+                else:
+                    new_blocks = []
+                    for b in m["content"]:
+                        if isinstance(b, dict) and b.get("type") == "tool_result":
+                            bt = _text_of(b.get("content"))
+                            if len(bt) >= self.card_min_chars and not _is_card_stub(bt):
+                                card = self._card_for(
+                                    bt, titles.get(str(b.get("tool_use_id", "")), "tool"), known,
+                                    keep_digests=keep_digests, keep_ids=keep_ids,
+                                )
+                                new_blocks.append({**b, "content": _replace_tool_text(b.get("content"), _card_stub(card, len(bt)))})
+                                continue
+                        new_blocks.append(b)
+                    out[i] = {**m, "content": new_blocks}
+            if not self.read_only and self._save_state() is False:
+                self._restore_state(snap)
+                return messages, 0
+            return out, len(indexes)
+
+    def _referenced_card_ids(self, messages: Sequence[Dict[str, Any]]) -> set:
+        ids = {cid for n in self.board.values() for cid in n.evidence}
+        for m in messages:
+            if _is_tool_result_msg(m):
+                t = _text_of(m.get("content"))
+                if _is_card_stub(t) or "reload_card(" in t:
+                    ids.update(re.findall(r"C-\d+", t))
+        return ids
 
     @staticmethod
     def _tool_titles(messages: List[Dict[str, Any]]) -> Dict[str, str]:
         return {tc.get("id", ""): _call_label(tc) for m in messages if _has_tool_calls(m)
-                for tc in m["tool_calls"] if isinstance(tc, dict)}
+                for tc in _iter_tool_calls(m)}
 
     def _card_for(self, text: str, title: str, known: Dict[str, EvictedCard],
-                  *, keep_digests: Optional[set] = None) -> EvictedCard:
+                  *, keep_digests: Optional[set] = None, keep_ids: Optional[set] = None) -> EvictedCard:
         """Card holding ``text`` verbatim; identical outputs share one card (``known`` maps digest -> card)."""
         digest = hashlib.sha1(text.encode("utf-8", "ignore")).hexdigest()
         if digest in known:
@@ -604,11 +785,12 @@ class EpochRefoldContextEngine(ContextEngine):
         self.cards[card_id] = known[digest] = card
         if len(self.cards) > _MAX_CARDS:
             protected = keep_digests or set()
+            protected_ids = keep_ids or set()
             for oldest_key in list(self.cards):
                 if len(self.cards) <= _MAX_CARDS:
                     break
                 cand = self.cards[oldest_key]
-                if cand.digest in protected or oldest_key == card_id:
+                if cand.digest in protected or oldest_key in protected_ids or oldest_key == card_id:
                     continue
                 evicted = self.cards.pop(oldest_key, None)
                 if evicted is not None and known.get(evicted.digest) is evicted:
@@ -641,7 +823,7 @@ class EpochRefoldContextEngine(ContextEngine):
             cleaned = _strip_prefold_reminder(_strip_merged_bridge(m))
             if cleaned is not None:
                 rest.append(cleaned)
-        user_idxs = _real_user_indexes(rest)
+        user_idxs = _real_user_indexes(rest, self._synthetic_user_fn)
         head_end = 0
         if len(user_idxs) < 2:  # single-task autonomous run: the task (first user turn) stays pinned at the head
             while head_end < min(self.protect_first_n, len(rest)):
@@ -654,8 +836,22 @@ class EpochRefoldContextEngine(ContextEngine):
         tail_start = max(tail_start, head_end)
         return list(messages[:n_sys]), rest[:head_end], rest[head_end:tail_start], rest[tail_start:]
 
+    def _emergency_tool_prune_ready(self, messages: List[Dict[str, Any]], tokens: Optional[int] = None) -> bool:
+        indexes, reclaimable = self._prune_plan(messages, tokens, include_current_turn=True)
+        if not indexes:
+            return False
+        est = tokens if (tokens is not None and tokens > 0) else _estimate_tokens(messages)
+        return est >= self.threshold_tokens or reclaimable >= max(
+            self.proactive_prune_min_reclaim_tokens, _SOFT_PRUNE_RECLAIM_FLOOR
+        )
+
     def has_content_to_compress(self, messages: List[Dict[str, Any]]) -> bool:
-        return bool(self._split(messages)[2])
+        if self._split(messages)[2]:
+            return True
+        est = max(self.last_prompt_tokens, _estimate_tokens(messages))
+        return (self._explicit_fold_pending or est >= self._effective_hard_ceiling) and self._emergency_tool_prune_ready(
+            messages, est
+        )
 
     def _pressure_relieved(self, freed: int, remaining: int) -> bool:
         return (remaining < self._effective_hwm * 0.85
@@ -664,7 +860,9 @@ class EpochRefoldContextEngine(ContextEngine):
     def compress(self, messages: List[Dict[str, Any]], current_tokens: Optional[int] = None,
                  focus_topic: Optional[str] = None, force: bool = False, memory_context: str = "") -> List[Dict[str, Any]]:
         try:
-            return self._compress(messages, current_tokens, focus_topic, force, memory_context)
+            with self._state_lock():
+                self._reload_if_changed()
+                return self._compress(messages, current_tokens, focus_topic, force, memory_context)
         finally:
             self._sync_board_to_l4()
 
@@ -673,6 +871,7 @@ class EpochRefoldContextEngine(ContextEngine):
         tokens = current_tokens if current_tokens and current_tokens > 0 else (
             self.last_prompt_tokens if self.last_prompt_tokens > 0 else None)
         working, pruned_n = self.prune_tool_results_only(messages, current_tokens=tokens)
+        freed = 0
         if pruned_n:
             freed = max(0, _estimate_tokens(messages) - _estimate_tokens(working))
             remaining = max(0, tokens - freed) if tokens else _estimate_tokens(working)
@@ -681,19 +880,64 @@ class EpochRefoldContextEngine(ContextEngine):
                 self._save_state()
                 return working  # Tier 1 was enough: not a single dialogue message is folded
 
+        est_working = (
+            max(0, tokens - freed)
+            if (tokens is not None and pruned_n)
+            else (tokens if tokens is not None else _estimate_tokens(working))
+        )
         system, head, middle, tail = self._split(working)
         head, middle, tail, mode = self._plan_layout(system, head, middle, tail)
-        if not middle:  # nothing foldable: stay a no-op but do not leave an explicit fold armed forever
+        post_fold = max(0, est_working - _estimate_tokens(middle))
+        need_emergency = (
+            (not middle and (force or self._explicit_fold_pending or est_working >= self._effective_hard_ceiling))
+            or (bool(middle) and post_fold >= self._effective_hard_ceiling)
+        )
+        if need_emergency and (force or self._emergency_tool_prune_ready(working, est_working)):
+            working, extra_n = self.prune_tool_results_only(
+                working, current_tokens=est_working, include_current_turn=True, force=True
+            )
+            if extra_n:
+                pruned_n += extra_n
+                freed = max(0, _estimate_tokens(messages) - _estimate_tokens(working))
+                est_working = max(0, tokens - freed) if tokens is not None else _estimate_tokens(working)
+                if not (force or self._explicit_fold_pending) and self._pressure_relieved(freed, est_working):
+                    self._warn_sent_in_epoch = False
+                    self._save_state()
+                    return working
+                system, head, middle, tail = self._split(working)
+                head, middle, tail, mode = self._plan_layout(system, head, middle, tail)
+
+        if not middle:
+            was_pending = self._explicit_fold_pending or bool(self._pending_phase_summary)
+            pending_summary = self._pending_phase_summary.strip()
+            if pending_summary:
+                self.phase_summaries.append(f"[Epoch {self.epoch_idx}] {_brief(pending_summary, 600)}")
+                del self.phase_summaries[:-_MAX_PHASE_SUMMARIES]
             self._explicit_fold_pending = False
             self._pending_phase_summary = ""
-            return working if pruned_n else messages
+            if pruned_n:
+                self._warn_sent_in_epoch = False
+                self._save_state()
+                return working
+            if was_pending:
+                self._save_state()
+            return messages
 
+        snap = self._snapshot_state()
+        explicit = self._explicit_fold_pending
         self._extend_ledger(middle, tail)
-        self._evict_to_cards(middle)
+        for m in middle:
+            if _has_tool_calls(m):
+                self.action_trail.extend(_call_label(tc) for tc in _iter_tool_calls(m))
+        del self.action_trail[:-_TRAIL_MAX]
+        if not (self.read_only and self.session_id):
+            self._evict_to_cards(middle, keep_ids=self._referenced_card_ids([*head, *tail]))
         focus = (focus_topic or "").strip()
-        summary = (self._pending_phase_summary.strip() or (f"Focus: {focus}" if focus else "")
-                   or self._auto_summary(head, middle, synthetic_fn=self._synthetic_user_fn))
-        self.phase_summaries.append(f"[Epoch {self.epoch_idx}] {_brief(summary, 600)}")
+        raw_summary = (self._pending_phase_summary.strip() or (f"Focus: {focus}" if focus else "")
+                       or self._auto_summary(head, middle, synthetic_fn=self._synthetic_user_fn))
+        summary = _brief(raw_summary, 600)
+        self.phase_summaries.append(f"[Epoch {self.epoch_idx}] {summary}")
+        del self.phase_summaries[:-_MAX_PHASE_SUMMARIES]
         bridge = self._render_bridge(summary, memory_context)
         if mode == "merge_tail":
             body = [*head, _merge_bridge(tail[0], bridge, prepend=True), *tail[1:]]
@@ -701,14 +945,22 @@ class EpochRefoldContextEngine(ContextEngine):
             body = [*head[:-1], _merge_bridge(head[-1], bridge, prepend=False), *tail]
         else:
             body = [*head, {"role": mode, "content": bridge}, *tail]
+        folded = [*system, *body]
+
+        # Never let an automatic (non-forced, non-explicit) fold enlarge the context (small middle vs large bridge).
+        if not explicit and not force and _estimate_tokens(folded) >= _estimate_tokens(working):
+            self._restore_state(snap)
+            return working if pruned_n else messages
 
         self.compression_count += 1
         self.epoch_idx += 1
         self._warn_sent_in_epoch = False
         self._explicit_fold_pending = False
         self._pending_phase_summary = ""
-        self._save_state()
-        return [*system, *body]
+        if not self.read_only and self._save_state() is False:
+            self._restore_state(snap)
+            return working if pruned_n else messages
+        return folded
 
     @staticmethod
     def _plan_layout(system: list, head: list, middle: list, tail: list) -> Tuple[list, list, list, str]:
@@ -731,20 +983,56 @@ class EpochRefoldContextEngine(ContextEngine):
             return head, middle, tail, "merge_head"
         return head, middle, tail, "user"
 
-    def _evict_to_cards(self, middle: List[Dict[str, Any]]) -> None:
-        for m in middle:
-            if _has_tool_calls(m):
-                self.action_trail.extend(_call_label(tc) for tc in m["tool_calls"] if isinstance(tc, dict))
-        del self.action_trail[:-_TRAIL_MAX]
+    def _evict_to_cards(self, middle: List[Dict[str, Any]], *, keep_ids: Optional[set] = None) -> None:
         names = self._tool_titles(middle)
         known = {c.digest: c for c in self.cards.values()}
         for m in middle:
-            if m.get("role") != "tool":
+            role = m.get("role")
+            if role not in ("tool", "user"):
                 continue
-            text = _text_of(m.get("content"))
-            if len(text) < self.card_min_chars or _is_card_stub(text):
+            if role == "user" and _is_tool_result_msg(m):
+                for b in m["content"]:
+                    if not isinstance(b, dict) or b.get("type") != "tool_result":
+                        continue
+                    sub_raw = b.get("content")
+                    sub_non = (
+                        [x for x in sub_raw if isinstance(x, dict) and x.get("type") not in ("text", "input_text", None)]
+                        if isinstance(sub_raw, list) else []
+                    )
+                    sub_txt = _text_of(sub_raw)
+                    t_title = names.get(str(b.get("tool_use_id", "")), "tool")
+                    if sub_non:
+                        mm_raw = json.dumps(sub_non, ensure_ascii=False)
+                        if len(mm_raw) > 4000:
+                            mm_raw = mm_raw[:4000] + "... [multimodal payload truncated; raw binary not verbatim-recoverable]"
+                        payload = f"{sub_txt}\n[multimodal blocks]: {mm_raw}" if sub_txt else f"[multimodal blocks]: {mm_raw}"
+                        self._card_for(payload, t_title, known, keep_ids=keep_ids)
+                    elif len(sub_txt) >= self.card_min_chars and not _is_card_stub(sub_txt):
+                        self._card_for(sub_txt, t_title, known, keep_ids=keep_ids)
                 continue
-            self._card_for(text, names.get(m.get("tool_call_id", ""), m.get("name") or "tool"), known)
+            raw = m.get("content")
+            non_text = (
+                [b for b in raw if isinstance(b, dict) and b.get("type") not in ("text", "input_text", None)]
+                if isinstance(raw, list) else []
+            )
+            text = _text_of(raw)
+            if non_text:
+                # Preserve non-text block metadata (truncated for huge binary data URIs) so multimodal tool/user outputs
+                # folded in Tier 2 are not silently dropped or falsely claimed verbatim-recoverable.
+                mm_raw = json.dumps(non_text, ensure_ascii=False)
+                if len(mm_raw) > 4000:
+                    mm_raw = mm_raw[:4000] + "... [multimodal payload truncated; raw binary not verbatim-recoverable]"
+                payload = f"{text}\n[multimodal blocks]: {mm_raw}" if text else f"[multimodal blocks]: {mm_raw}"
+                title = (
+                    "user_multimodal"
+                    if role == "user"
+                    else names.get(m.get("tool_call_id", ""), m.get("name") or "tool")
+                )
+                self._card_for(payload, title, known, keep_ids=keep_ids)
+                continue
+            if role != "tool" or len(text) < self.card_min_chars or _is_card_stub(text):
+                continue
+            self._card_for(text, names.get(m.get("tool_call_id", ""), m.get("name") or "tool"), known, keep_ids=keep_ids)
 
     # -- dialogue thread ---------------------------------------------------------------
 
@@ -878,10 +1166,10 @@ class EpochRefoldContextEngine(ContextEngine):
             cards = list(self.cards.values())
             lines = [f"- [{c.card_id}] {c.summary_stub}" for c in cards[-_STUB_CATALOG_MAX:]]
             older = len(cards) - len(lines)
-            first_shown = cards[0].card_id
+            first_omitted = cards[0].card_id
             last_omitted = cards[older - 1].card_id if older > 0 else ""
             head = f"EVICTED TOOL RESULTS ({len(cards)}; verbatim via reload_card('{cards[-1].card_id}')):"
-            parts.append(head + (f"\n({older} older cards omitted; ids {first_shown}..{last_omitted})" if older else "") + "\n" + "\n".join(lines))
+            parts.append(head + (f"\n({older} older cards omitted; ids {first_omitted}..{last_omitted})" if older else "") + "\n" + "\n".join(lines))
         if self.action_trail:
             parts.append("RECENT ACTIONS (already done, avoid repeating):\n" + "\n".join(f"- {a}" for a in self.action_trail[-30:]))
         if memory_context and memory_context.strip():
@@ -902,44 +1190,70 @@ class EpochRefoldContextEngine(ContextEngine):
         Fail-open: an unwritable DB never breaks compaction. Returns the number written."""
         if self.read_only:
             return 0
-        pending = [n for n in self.board.values()
-                   if n.status in _L4_SYNC_STATUSES and self._l4_synced.get(n.slot_id) != n.version]
-        if not pending:
-            return 0
-        owns_store = store is None
-        written = 0
-        synced_any = False
-        try:
-            if owns_store:
-                from .hippograph import HippoGraphStore
-                store = HippoGraphStore(Path(self._home()) / _L4_DB_NAME)
-            for note in pending:
-                try:
-                    status = self._remember_note(store, note)
-                    if status == "written":
-                        written += 1
-                        self._l4_synced[note.slot_id] = note.version
-                        synced_any = True
-                    elif status == "exists":
-                        self._l4_synced[note.slot_id] = note.version
-                        synced_any = True
-                except Exception as note_exc:  # noqa: BLE001 - one bad note must not abort other valid notes
-                    logger.debug("epoch_refold: skipped note %s during L5->L4 sync: %s", note.slot_id, note_exc)
-        except Exception as exc:  # noqa: BLE001 - L4 is best-effort
-            logger.debug("epoch_refold: L5->L4 sync skipped: %s", exc)
-        finally:
-            if owns_store and store is not None:
-                store.close()
-        if synced_any:
-            self._save_state()
-        return written
+        with self._state_lock():
+            self._reload_if_changed()
+            pending = [
+                n for n in self.board.values()
+                if (n.status in _L4_SYNC_STATUSES and self._l4_synced.get(n.slot_id) != n.version)
+                or (n.status == "HYPOTHESIS" and 0 < self._l4_synced.get(n.slot_id, 0) < n.version)
+            ]
+            if not pending:
+                return 0
+            if store is None:
+                store = getattr(self, "_l4_store", None)
+            owns_store = store is None
+            written = 0
+            synced_any = False
+            try:
+                if owns_store:
+                    from .hippograph import HippoGraphStore
+                    store = HippoGraphStore(Path(self._home()) / _L4_DB_NAME)
+                for note in pending:
+                    try:
+                        if note.status == "HYPOTHESIS":
+                            if self._retire_downgraded_note(store, note):
+                                self._l4_synced.pop(note.slot_id, None)
+                                synced_any = True
+                            continue
+                        status = self._remember_note(store, note)
+                        if status == "written":
+                            written += 1
+                            self._l4_synced[note.slot_id] = note.version
+                            synced_any = True
+                        elif status == "exists":
+                            self._l4_synced[note.slot_id] = note.version
+                            synced_any = True
+                    except Exception as note_exc:  # noqa: BLE001 - one bad note must not abort other valid notes
+                        logger.debug("epoch_refold: skipped note %s during L5->L4 sync: %s", note.slot_id, note_exc)
+            except Exception as exc:  # noqa: BLE001 - L4 is best-effort
+                logger.debug("epoch_refold: L5->L4 sync skipped: %s", exc)
+            finally:
+                if owns_store and store is not None:
+                    store.close()
+            if synced_any:
+                self._save_state()
+            return written
+
+    def _note_text_and_rec_id(self, slot_id: str, version: int, status: str, title: str, summary: str,
+                              evidence: Sequence[str], location: str = "") -> Tuple[str, str]:
+        text = f"{title}: {summary}" if (title and summary) else (title or summary)
+        if evidence:
+            text += f" (evidence: {', '.join(evidence)})"
+        rec_id = "l5_" + hashlib.sha1(
+            f"{self.session_id}|{slot_id}|{version}|{status}|{location}|{text}".encode("utf-8")
+        ).hexdigest()[:16]
+        return text, rec_id
+
+    def _retire_downgraded_note(self, store: Any, note: BoardNote) -> bool:
+        return store.retire_board_note(
+            note.slot_id, session_id=self.session_id, reason="downgraded to hypothesis"
+        ) != "pinned"
 
     def _remember_note(self, store: Any, note: BoardNote) -> str:
         refuted = note.status == "REFUTED"
-        text = f"{note.title}: {note.summary}" if (note.title and note.summary) else (note.title or note.summary)
-        if note.evidence:
-            text += f" (evidence: {', '.join(note.evidence)})"
-        rec_id = "l5_" + hashlib.sha1(f"{self.session_id}|{note.slot_id}|{note.version}".encode("utf-8")).hexdigest()[:16]
+        text, rec_id = self._note_text_and_rec_id(
+            note.slot_id, note.version, note.status, note.title, note.summary, note.evidence, note.location
+        )
         return store.sync_board_note(
             text,
             slot_id=note.slot_id,
@@ -970,53 +1284,150 @@ class EpochRefoldContextEngine(ContextEngine):
         status = str(args.get("status", "")).strip().upper()
         if status not in BOARD_STATUSES:
             return {"error": f"status must be one of {', '.join(BOARD_STATUSES)}"}
-        slot = str(args.get("slot_id", "")).strip()
-        if not slot:
-            prefix = f"{self.session_id}:" if self.session_id else ""
-            slot = f"{prefix}N-{len(self.board) + 1:02d}"
-        raw_cards = args.get("evidence_cards") or []
-        wanted = [str(c).strip().upper() for c in (raw_cards if isinstance(raw_cards, list) else [raw_cards]) if str(c).strip()]
-        evidence = [c for c in wanted if c in self.cards]
-        previous = self.board.get(slot)
         title = str(args.get("title", "")).strip()[:160]
         summary = str(args.get("summary", "")).strip()[:1400]
         if not title and not summary:
             return {"error": "title or summary must be non-empty"}
-        note = BoardNote(
-            slot_id=slot, status=status, title=title,
-            location=str(args.get("location", "")).strip()[:160], summary=summary,
-            evidence=evidence, epoch_idx=self.epoch_idx, version=previous.version + 1 if previous else 1)
-        if previous is not None:
-            self.board_history.append({**asdict(previous), "superseded_by_version": note.version})
-            del self.board_history[:-_MAX_BOARD_HISTORY]
-        self.board.pop(slot, None)
-        self.board[slot] = note
-        self._save_state()
-        result = {"ok": True, "slot_id": slot, "version": note.version, "status": status,
-                  "superseded_previous": previous is not None, "evidence": evidence,
-                  "unknown_cards": [c for c in wanted if c not in self.cards]}
-        if is_truthy_value(args.get("persist", False)) and status in _L4_SYNC_STATUSES:
-            self._sync_board_to_l4()
-            result["persisted_to_l4"] = self._l4_synced.get(slot) == note.version
-        return result
+        with self._state_lock():
+            self._reload_if_changed()
+            slot = str(args.get("slot_id", "")).strip()
+            if not slot:
+                prefix = f"{self.session_id}:" if self.session_id else ""
+                slot = f"{prefix}N-{len(self.board) + 1:02d}"
+            raw_cards = args.get("evidence_cards") or []
+            wanted = [str(c).strip().upper() for c in (raw_cards if isinstance(raw_cards, list) else [raw_cards]) if str(c).strip()]
+            evidence = [c for c in wanted if c in self.cards]
+            previous = self.board.get(slot)
+            note = BoardNote(
+                slot_id=slot, status=status, title=title,
+                location=str(args.get("location", "")).strip()[:160], summary=summary,
+                evidence=evidence, epoch_idx=self.epoch_idx, version=previous.version + 1 if previous else 1)
+            if previous is not None:
+                self.board_history.append({**asdict(previous), "superseded_by_version": note.version})
+                del self.board_history[:-_MAX_BOARD_HISTORY]
+            self.board.pop(slot, None)
+            self.board[slot] = note
+            self._save_state()
+            result = {"ok": True, "slot_id": slot, "version": note.version, "status": status,
+                      "superseded_previous": previous is not None, "evidence": evidence,
+                      "unknown_cards": [c for c in wanted if c not in self.cards]}
+            if is_truthy_value(args.get("persist", False)) and status in _L4_SYNC_STATUSES:
+                self._sync_board_to_l4()
+                result["persisted_to_l4"] = self._l4_synced.get(slot) == note.version
+            return result
 
     def _tool_fold_epoch(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        self._explicit_fold_pending = True
-        self._pending_phase_summary = str(args.get("phase_summary", "")).strip()
-        self._save_state()
+        with self._state_lock():
+            self._reload_if_changed()
+            self._explicit_fold_pending = True
+            self._pending_phase_summary = str(args.get("phase_summary", "")).strip()
+            self._save_state()
         return {"ok": True, "message": "Fold scheduled: the context is compacted at the next boundary. "
                                        "Keep working; pinned notes and evicted cards carry over."}
 
     def _tool_reload_card(self, args: Dict[str, Any]) -> Dict[str, Any]:
-        card_id = str(args.get("card_id", "")).strip().upper()
-        card = self.cards.get(card_id)
-        if card is None:
-            return {"error": f"card '{card_id}' not found", "available": list(self.cards)[-20:]}
-        card.reload_count += 1
-        self.reloads += 1
-        return {"card_id": card.card_id, "title": card.title, "content": card.content}
+        with self._state_lock():
+            self._reload_if_changed()
+            card_id = str(args.get("card_id", "")).strip().upper()
+            card = self.cards.get(card_id)
+            if card is None:
+                return {"error": f"card '{card_id}' not found", "available": list(self.cards)[-20:]}
+            card.reload_count += 1
+            self.reloads += 1
+            if not self.read_only:
+                self._save_state()
+            return {"card_id": card.card_id, "title": card.title, "content": card.content}
 
     # -- session lifecycle & persistence ------------------------------------------
+
+    def _snapshot_state(self) -> Dict[str, Any]:
+        return {
+            "epoch_idx": self.epoch_idx,
+            "compression_count": self.compression_count,
+            "board": {k: replace(v) for k, v in self.board.items()},
+            "board_history": list(self.board_history),
+            "cards": {k: replace(v) for k, v in self.cards.items()},
+            "next_card_num": self._next_card_num,
+            "phase_summaries": list(self.phase_summaries),
+            "action_trail": list(self.action_trail),
+            "dialogue_ledger": list(self.dialogue_ledger),
+            "ledger_turns": self._ledger_turns,
+            "l4_synced": dict(self._l4_synced),
+            "reloads": self.reloads,
+            "warn_sent_in_epoch": self._warn_sent_in_epoch,
+            "explicit_fold_pending": self._explicit_fold_pending,
+            "pending_phase_summary": self._pending_phase_summary,
+        }
+
+    def _restore_state(self, snap: Dict[str, Any]) -> None:
+        self.epoch_idx = snap["epoch_idx"]
+        self.compression_count = snap["compression_count"]
+        self.board = snap["board"]
+        self.board_history = snap["board_history"]
+        self.cards = snap["cards"]
+        self._next_card_num = snap["next_card_num"]
+        self.phase_summaries = snap["phase_summaries"]
+        self.action_trail = snap["action_trail"]
+        self.dialogue_ledger = snap["dialogue_ledger"]
+        self._ledger_turns = snap["ledger_turns"]
+        self._l4_synced = snap["l4_synced"]
+        self.reloads = snap["reloads"]
+        self._warn_sent_in_epoch = snap["warn_sent_in_epoch"]
+        self._explicit_fold_pending = snap["explicit_fold_pending"]
+        self._pending_phase_summary = snap["pending_phase_summary"]
+
+    @contextmanager
+    def _state_lock(self) -> Iterator[None]:
+        """Reentrant cross-process lock around load -> mutate -> save for shared session_id JSON files."""
+        with self._thread_lock:
+            fh = None
+            if self._lock_depth == 0 and not self.read_only and self.session_id:
+                path = self._state_path()
+                if path is not None:
+                    try:
+                        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                        fh = open(path.with_suffix(".lock"), "a+b")
+                        if _fcntl is not None:
+                            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+                        elif _msvcrt is not None:
+                            fh.seek(0)
+                            _msvcrt.locking(fh.fileno(), _msvcrt.LK_LOCK, 1)
+                    except OSError:
+                        if fh is not None:
+                            try:
+                                fh.close()
+                            except OSError:
+                                pass
+                            fh = None
+            self._lock_depth += 1
+            try:
+                yield
+            finally:
+                self._lock_depth -= 1
+                if fh is not None:
+                    try:
+                        if _fcntl is not None:
+                            _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+                        elif _msvcrt is not None:
+                            fh.seek(0)
+                            _msvcrt.locking(fh.fileno(), _msvcrt.LK_UNLCK, 1)
+                    except OSError:
+                        pass
+                    try:
+                        fh.close()
+                    except OSError:
+                        pass
+
+    def _reload_if_changed(self) -> None:
+        path = self._state_path()
+        if path is None:
+            return
+        try:
+            st = path.stat()
+        except OSError:
+            return
+        if (st.st_mtime_ns, st.st_size) != self._state_sig:
+            self._load_state()
 
     def _state_path(self) -> Optional[Path]:
         if not self.session_id:
@@ -1025,12 +1436,12 @@ class EpochRefoldContextEngine(ContextEngine):
         digest = hashlib.sha1(self.session_id.encode("utf-8", "ignore")).hexdigest()[:10]
         return Path(self._home()) / "epoch_refold" / f"{safe}_{digest}.json"
 
-    def _save_state(self) -> None:
+    def _save_state(self) -> bool:
         if self.read_only:
-            return
+            return False
         path = self._state_path()
         if path is None:
-            return
+            return True
         state = {
             "version": STATE_VERSION, "epoch_idx": self.epoch_idx, "compression_count": self.compression_count,
             "board": [asdict(n) for n in self.board.values()], "board_history": self.board_history[-_MAX_BOARD_HISTORY:],
@@ -1053,26 +1464,31 @@ class EpochRefoldContextEngine(ContextEngine):
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(state, fh, ensure_ascii=False)
             os.replace(tmp, path)
-        except OSError as exc:
+            st = path.stat()
+            self._state_sig = (st.st_mtime_ns, st.st_size)
+            return True
+        except (OSError, ValueError) as exc:
             logger.warning("epoch_refold: could not persist session state to %s: %s", path, exc)
             if tmp:
                 try:
                     os.unlink(tmp)
                 except OSError:
                     pass
+            return False
 
     def _load_state(self) -> None:
         path = self._state_path()
         if path is None or not path.is_file():
             return
         try:
+            st = path.stat()
             state = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(state, dict) or state.get("version") != STATE_VERSION:
                 return
             self.epoch_idx = int(state["epoch_idx"])
             self.compression_count = int(state.get("compression_count", 0))
             self.board = {n["slot_id"]: BoardNote(**n) for n in state.get("board", [])}
-            self.board_history = list(state.get("board_history", []))
+            self.board_history = list(state.get("board_history", []))[-_MAX_BOARD_HISTORY:]
             self.cards = {c["card_id"]: EvictedCard(**c) for c in state.get("cards", [])}
             max_seen = max((int(cid[2:]) for cid in self.cards if cid.startswith("C-") and cid[2:].isdigit()), default=0)
             self._next_card_num = max(int(state.get("next_card_num", 0) or 0), max_seen + 1)
@@ -1087,6 +1503,7 @@ class EpochRefoldContextEngine(ContextEngine):
             self._responses_seen = int(state.get("responses_seen", 0))
             self._explicit_fold_pending = bool(state.get("explicit_fold_pending", False))
             self._pending_phase_summary = str(state.get("pending_phase_summary", ""))
+            self._state_sig = (st.st_mtime_ns, st.st_size)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             logger.warning("epoch_refold: ignoring unreadable session state %s: %s", path, exc)
             self._reset_epoch_state()
@@ -1101,17 +1518,29 @@ class EpochRefoldContextEngine(ContextEngine):
 
     def on_session_end(self, session_id: str, messages: List[Dict[str, Any]]) -> None:
         self.session_id = self.session_id or session_id or ""
-        self._save_state()
         self._sync_board_to_l4()
 
     def on_session_reset(self) -> None:
-        super().on_session_reset()
-        self._reset_epoch_state()
+        with self._state_lock():
+            super().on_session_reset()
+            self._reset_epoch_state()
+            if self.session_id and not self.read_only:
+                self._save_state()
+            else:
+                path = self._state_path()
+                if path is not None:
+                    try:
+                        st = path.stat()
+                        self._state_sig = (st.st_mtime_ns, st.st_size)
+                    except OSError:
+                        self._state_sig = None
 
     def get_status(self) -> Dict[str, Any]:
-        status = super().get_status()
-        by_status = {s: sum(1 for n in self.board.values() if n.status == s) for s in BOARD_STATUSES}
-        status.update(epoch_idx=self.epoch_idx, board_confirmed=by_status["CONFIRMED"],
-                      board_hypothesis=by_status["HYPOTHESIS"], board_refuted=by_status["REFUTED"],
-                      evicted_cards=len(self.cards), reloads=self.reloads)
-        return status
+        with self._state_lock():
+            self._reload_if_changed()
+            status = super().get_status()
+            by_status = {s: sum(1 for n in self.board.values() if n.status == s) for s in BOARD_STATUSES}
+            status.update(epoch_idx=self.epoch_idx, board_confirmed=by_status["CONFIRMED"],
+                          board_hypothesis=by_status["HYPOTHESIS"], board_refuted=by_status["REFUTED"],
+                          evicted_cards=len(self.cards), reloads=self.reloads)
+            return status

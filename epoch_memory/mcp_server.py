@@ -110,7 +110,8 @@ class MemPagingMCPServer:
                     arguments = {}
                 if not isinstance(arguments, dict):
                     return _ok({"content": [{"type": "text", "text": json.dumps({"error": "arguments must be a JSON object"})}], "isError": True})
-                if not self.session.handles_tool(name):
+                allowed_tools = {t["name"] for t in self._mcp_tools()}
+                if name not in allowed_tools:
                     return _err(-32602, f"Unknown tool: {name}")
                 try:
                     raw = self.session.handle_tool_call(name, arguments)

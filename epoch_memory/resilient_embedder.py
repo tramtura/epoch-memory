@@ -14,6 +14,7 @@ import math
 import os
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections import OrderedDict
@@ -22,10 +23,6 @@ from typing import Callable, List, Optional
 logger = logging.getLogger(__name__)
 
 _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
-
-
-def is_zero_vector(vec) -> bool:
-    return not vec or not any(vec)
 
 
 class ResilientEmbedder:
@@ -56,6 +53,7 @@ class ResilientEmbedder:
         self._cache: "OrderedDict[str, List[float]]" = OrderedDict()
         self._lock = threading.Lock()
         self._down_until = 0.0
+        self._embed_key = "inputs"  # TEI uses "inputs"; auto-falls back to custom "texts" on HTTP 400/422
         self.stats = {"hits": 0, "live": 0, "failures": 0, "fallbacks": 0}
 
     @staticmethod
@@ -98,7 +96,8 @@ class ResilientEmbedder:
             vec = self._post(text[: self.max_chars], self.live_timeout if timeout is None else float(timeout))
         except Exception as exc:  # noqa: BLE001 - every failure mode degrades identically
             with self._lock:
-                self._down_until = self._clock() + self.cooldown_sec
+                if timeout is None or float(timeout) >= self.live_timeout:
+                    self._down_until = self._clock() + self.cooldown_sec
                 self.stats["failures"] += 1
                 self.stats["fallbacks"] += 1
             logger.debug("hippograph embedder unavailable (%s); BM25+PPR only for %.0fs", exc, self.cooldown_sec)
@@ -112,6 +111,16 @@ class ResilientEmbedder:
                     self._cache.popitem(last=False)
         return list(vec)
 
+    def _send(self, url: str, body: dict, timeout: float):
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        request = urllib.request.Request(
+            url, data=json.dumps(body).encode("utf-8"), method="POST", headers=headers,
+        )
+        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - scheme validated above
+            return json.loads(response.read(_MAX_RESPONSE_BYTES))
+
     def _post(self, text: str, timeout: float) -> List[float]:
         openai_style = self.embed_url.rstrip("/").endswith("/embeddings")
         url = self.embed_url
@@ -121,18 +130,17 @@ class ResilientEmbedder:
             body: dict = {"input": [text]}
             if self.model:
                 body["model"] = self.model
+            payload = self._send(url, body, timeout)
         else:
-            # Hugging Face TEI (/embed) expects {"inputs": ...}; also works with custom /embed servers.
-            body = {"inputs": [text]}
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
-        request = urllib.request.Request(
-            url, data=json.dumps(body).encode("utf-8"), method="POST",
-            headers=headers,
-        )
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - scheme validated above
-            payload = json.loads(response.read(_MAX_RESPONSE_BYTES))
+            key = self._embed_key
+            try:
+                payload = self._send(url, {key: [text]}, timeout)
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (400, 422):
+                    raise
+                alt = "texts" if key == "inputs" else "inputs"
+                payload = self._send(url, {alt: [text]}, timeout)
+                self._embed_key = alt
         if isinstance(payload, list) and payload and isinstance(payload[0], list):
             raw = payload[0]  # TEI /embed returns [[float, ...]]
         elif isinstance(payload, dict) and "data" in payload:

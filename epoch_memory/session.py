@@ -14,6 +14,7 @@ Combines ``HippoGraphStore`` (L4 episodic memory with event-driven forgetting) a
 from __future__ import annotations
 
 import json
+import logging
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -24,11 +25,15 @@ from .epoch_refold import (
     FOLD_EPOCH_SCHEMA,
     RELOAD_CARD_SCHEMA,
     _estimate_tokens,
+    _inspect_user_turn,
+    _is_standalone_bridge,
     _strip_prefold_reminder,
     is_truthy_value,
 )
 from .hippograph import ACTIVE, INACTIVE_STATUSES, HippoGraphStore
 from .resilient_embedder import ResilientEmbedder
+
+logger = logging.getLogger(__name__)
 
 _SWEEP_EVERY_TICKS = 25
 _PREFETCH_HEADER = "## HippoGraph L4 — Relevant Facts from Past Sessions\n"
@@ -154,7 +159,8 @@ def _extract_user_query_text(content: Any) -> str:
         return content
     if isinstance(content, list):
         return "\n".join(
-            b["text"] for b in content if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+            b["text"] for b in content
+            if isinstance(b, dict) and b.get("type") in ("text", "input_text", None) and isinstance(b.get("text"), str)
         )
     return ""
 
@@ -259,6 +265,7 @@ class MemorySession:
             prefold_warning=prefold_warning,
             read_only=self.read_only,
         )
+        self.context._l4_store = self.store
         self.context.on_session_start(self.session_id, data_home=str(self.data_dir))
 
         self._last_prefetch_ids: List[str] = []
@@ -266,7 +273,10 @@ class MemorySession:
         self._usage_recorded_in_turn: bool = False
         self._frozen_push: str = ""
         if not self.read_only and run_startup_sweep:
-            self.store.decay_sweep()
+            try:
+                self.store.decay_sweep()
+            except Exception as exc:  # noqa: BLE001 - startup sweep is best-effort
+                logger.debug("epoch-memory startup decay_sweep failed: %s", exc)
         if run_startup_sweep or not self.read_only:
             self._frozen_push = self._build_push(push_limit, push_max_chars)
 
@@ -348,7 +358,7 @@ class MemorySession:
         used = 0
         for h in hits:
             line = f"- [{h['rec_id']}] {_escape_memory_tags(_squash(h['text'], 260))}"
-            if lines and used + len(line) + 1 > budget:
+            if used + len(line) + 1 > budget:
                 break
             lines.append(line)
             ids.append(h["rec_id"])
@@ -402,7 +412,7 @@ class MemorySession:
             for m in messages
             if (cleaned := _strip_prefold_reminder(_strip_prefetch_from_message(m))) is not None
         ]
-        effective_tokens: int = int(current_tokens) if current_tokens is not None else _estimate_tokens(msgs)
+        effective_tokens: int = int(current_tokens) if current_tokens else _estimate_tokens(msgs)
         self.context.last_prompt_tokens = effective_tokens
 
         # Tier 1: demand-driven eviction of dead tool outputs from completed past turns
@@ -417,8 +427,10 @@ class MemorySession:
             if (not self.context._explicit_fold_pending
                     and self.context._pressure_relieved(freed, effective_tokens)):
                 tier1_relieved = True
-                self.context._warn_sent_in_epoch = False
-                self.context._save_state()
+                with self.context._state_lock():
+                    self.context._reload_if_changed()
+                    self.context._warn_sent_in_epoch = False
+                    self.context._save_state()
 
         # Tier 2: epochal fold ONLY when genuinely above dynamic HWM (+ grace) or hard ceiling (or explicit fold)
         if not tier1_relieved and (
@@ -433,8 +445,15 @@ class MemorySession:
         # Optional transient high-threshold L4 prefetch BEFORE appending any synthetic L8 reminder,
         # so reminder text never contaminates prefetch queries or bypasses trivial-query filtering.
         if inject_prefetch:
-            last_user_idx = next((i for i in range(len(msgs) - 1, -1, -1) if msgs[i].get("role") == "user"), None)
-            if last_user_idx is not None:
+            last_user_idx = next(
+                (i for i in range(len(msgs) - 1, -1, -1)
+                 if msgs[i].get("role") == "user" and not _is_standalone_bridge(msgs[i])),
+                None,
+            )
+            if (
+                last_user_idx is not None
+                and _inspect_user_turn(msgs[last_user_idx], self.context._synthetic_user_fn)[0] == ""
+            ):
                 query_text = _extract_user_query_text(msgs[last_user_idx].get("content"))
                 if query_text:
                     pf = self.prefetch(query_text)
@@ -481,10 +500,11 @@ class MemorySession:
                 out_hits: List[Dict[str, Any]] = []
                 for h in hits:
                     rec_sid = (h.get("session_id") or "").strip()
-                    item = {**h, "session_id": rec_sid}
+                    text = _squash(str(h.get("text") or ""), 600)
+                    item = {**h, "session_id": rec_sid, "text": text}
                     if item.get("category") == "session_board" and rec_sid and rec_sid != cur_sid:
                         item["foreign_session"] = True
-                        item["text"] = f"[foreign session {rec_sid} — reference only, not current task] {item.get('text', '')}"
+                        item["text"] = f"[foreign session {rec_sid} — reference only, not current task] {text}"
                     out_hits.append(item)
                 return json.dumps({"results": out_hits, "count": len(out_hits)}, ensure_ascii=False)
             if self.read_only:
@@ -531,23 +551,32 @@ class MemorySession:
         if not self.read_only and not self._usage_recorded_in_turn:
             self.context.update_from_response({"prompt_tokens": self.context.last_prompt_tokens})
         self._usage_recorded_in_turn = False
-        if self.read_only or not interactive:
-            return {"tick": self.store.current_tick(), "advanced": False, "feedback": {"used": 0, "ignored": 0}}
-        tick = self.store.advance_turn_tick(1)
         injected, self._last_prefetch_ids = self._last_prefetch_ids, []
         query, self._last_prefetch_query = self._last_prefetch_query, ""
+        if self.read_only or not interactive:
+            return {"tick": self.store.current_tick(), "advanced": False, "feedback": {"used": 0, "ignored": 0}}
+        try:
+            tick = self.store.advance_turn_tick(1)
+        except Exception as exc:  # noqa: BLE001 - SQLITE_BUSY must never crash turn completion
+            logger.debug("epoch-memory advance_turn_tick failed: %s", exc)
+            return {"tick": self.store.current_tick(), "advanced": False, "feedback": {"used": 0, "ignored": 0}}
         fb = {"used": 0, "ignored": 0}
-        if injected:
-            fb = self.store.observe_turn_feedback(injected, assistant_text or "", query=query, current_tick=tick)
-        decayed = self.store.decay_sweep(tick) if (tick % _SWEEP_EVERY_TICKS == 0) else 0
+        decayed = 0
+        try:
+            if injected:
+                fb = self.store.observe_turn_feedback(injected, assistant_text or "", query=query, current_tick=tick)
+            if tick % _SWEEP_EVERY_TICKS == 0:
+                decayed = self.store.decay_sweep(tick)
+        except Exception as exc:  # noqa: BLE001 - grading/sweeping must never crash turn completion
+            logger.debug("epoch-memory turn feedback/sweep failed: %s", exc)
         return {"tick": tick, "advanced": True, "feedback": fb, "decayed": decayed}
 
     def close(self, messages: Optional[List[Dict[str, Any]]] = None, *, sync_board: bool = True) -> None:
         try:
             if not self.read_only and sync_board:
                 self.context._sync_board_to_l4(store=self.store)
-                self.context._save_state()
         finally:
+            self.context._l4_store = None
             self.store.close()
 
     def __enter__(self) -> "MemorySession":

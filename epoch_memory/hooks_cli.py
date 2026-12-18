@@ -16,8 +16,18 @@ import os
 import re
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Iterator, Optional
+
+try:
+    import fcntl as _fcntl
+except ImportError:  # Windows
+    _fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt as _msvcrt
+except ImportError:  # POSIX
+    _msvcrt = None  # type: ignore[assignment]
 
 from .session import MemorySession
 
@@ -40,6 +50,42 @@ def _hook_state_path(data_dir: Path, session_id: str, *, create_dir: bool = Fals
     if create_dir:
         p.mkdir(parents=True, exist_ok=True, mode=0o700)
     return p / f"{safe}_{digest}.json"
+
+
+@contextmanager
+def _hook_state_lock(data_dir: Path, session_id: str) -> Iterator[None]:
+    fp = _hook_state_path(data_dir, session_id, create_dir=True)
+    fh = None
+    try:
+        fh = open(fp.with_suffix(".lock"), "a+b")
+        if _fcntl is not None:
+            _fcntl.flock(fh.fileno(), _fcntl.LOCK_EX)
+        elif _msvcrt is not None:
+            fh.seek(0)
+            _msvcrt.locking(fh.fileno(), _msvcrt.LK_LOCK, 1)
+    except OSError:
+        if fh is not None:
+            try:
+                fh.close()
+            except OSError:
+                pass
+            fh = None
+    try:
+        yield
+    finally:
+        if fh is not None:
+            try:
+                if _fcntl is not None:
+                    _fcntl.flock(fh.fileno(), _fcntl.LOCK_UN)
+                elif _msvcrt is not None:
+                    fh.seek(0)
+                    _msvcrt.locking(fh.fileno(), _msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            try:
+                fh.close()
+            except OSError:
+                pass
 
 
 def _load_hook_state(data_dir: Path, session_id: str) -> Dict[str, Any]:
@@ -142,10 +188,11 @@ def run_command(args: argparse.Namespace, payload: Dict[str, Any]) -> Dict[str, 
             query = str(payload.get("query") or payload.get("prompt") or args.query or "")
             text = sess.prefetch(query)
             if not args.read_only:
-                st = _load_hook_state(data_dir, session_id)
-                st["last_prefetch_ids"] = list(sess._last_prefetch_ids)
-                st["last_prefetch_query"] = query
-                _save_hook_state(data_dir, session_id, st)
+                with _hook_state_lock(data_dir, session_id):
+                    st = _load_hook_state(data_dir, session_id)
+                    st["last_prefetch_ids"] = list(sess._last_prefetch_ids)
+                    st["last_prefetch_query"] = query
+                    _save_hook_state(data_dir, session_id, st)
             if getattr(args, "claude_code", False):
                 if not text:
                     return {}
@@ -169,22 +216,26 @@ def run_command(args: argparse.Namespace, payload: Dict[str, Any]) -> Dict[str, 
             if args.non_interactive:
                 interactive = False
             elif raw_interactive is None:
-                interactive = platform not in {"cron", "subagent", "mcp", "background", "batch"} and not session_id.startswith("cron")
+                interactive = platform not in {"cron", "subagent", "mcp", "background", "batch", "flush"} and not session_id.startswith("cron")
             else:
                 interactive = _parse_bool(raw_interactive)
-            st = _load_hook_state(data_dir, session_id)
-            # Only grade feedback when real assistant text was supplied (Stop hooks without reply text must not penalize facts)
-            if assistant_text.strip():
-                sess._last_prefetch_ids = list(st.get("last_prefetch_ids") or [])
-                sess._last_prefetch_query = str(st.get("last_prefetch_query") or "")
+            if not args.read_only:
+                with _hook_state_lock(data_dir, session_id):
+                    st = _load_hook_state(data_dir, session_id)
+                    if assistant_text.strip():
+                        sess._last_prefetch_ids = list(st.get("last_prefetch_ids") or [])
+                        sess._last_prefetch_query = str(st.get("last_prefetch_query") or "")
+                    else:
+                        sess._last_prefetch_ids = []
+                        sess._last_prefetch_query = ""
+                    res = sess.on_turn_complete(assistant_text, interactive=bool(interactive))
+                    st["last_prefetch_ids"] = []
+                    st["last_prefetch_query"] = ""
+                    _save_hook_state(data_dir, session_id, st)
             else:
                 sess._last_prefetch_ids = []
                 sess._last_prefetch_query = ""
-            res = sess.on_turn_complete(assistant_text, interactive=bool(interactive))
-            if not args.read_only:
-                st["last_prefetch_ids"] = []
-                st["last_prefetch_query"] = ""
-                _save_hook_state(data_dir, session_id, st)
+                res = sess.on_turn_complete(assistant_text, interactive=bool(interactive))
             return {"ok": True, **res}
 
         if cmd == "prepare-messages":
@@ -208,11 +259,12 @@ def run_command(args: argparse.Namespace, payload: Dict[str, Any]) -> Dict[str, 
                 inject_prefetch=inject_prefetch,
                 memory_context=memory_context,
             )
-            if stats.get("prefetched_ids") and not args.read_only:
-                st = _load_hook_state(data_dir, session_id)
-                st["last_prefetch_ids"] = list(stats["prefetched_ids"])
-                st["last_prefetch_query"] = str(sess._last_prefetch_query or "")
-                _save_hook_state(data_dir, session_id, st)
+            if inject_prefetch and not args.read_only:
+                with _hook_state_lock(data_dir, session_id):
+                    st = _load_hook_state(data_dir, session_id)
+                    st["last_prefetch_ids"] = list(stats["prefetched_ids"])
+                    st["last_prefetch_query"] = str(sess._last_prefetch_query or "")
+                    _save_hook_state(data_dir, session_id, st)
             return {"ok": True, "messages": new_msgs, "stats": stats}
 
         if cmd == "tool-call":
@@ -228,18 +280,29 @@ def run_command(args: argparse.Namespace, payload: Dict[str, Any]) -> Dict[str, 
             if not sess.handles_tool(name):
                 return {"ok": False, "error": f"Unknown tool: {name}"}
             raw = sess.handle_tool_call(name, targs)
+            try:
+                parsed = json.loads(raw)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict) and parsed.get("error") and not parsed.get("ok"):
+                return {"ok": False, "error": str(parsed["error"]), "tool": name, "output": raw}
             return {"ok": True, "tool": name, "output": raw}
 
         if cmd == "session-end":
             synced = sess.context._sync_board_to_l4(store=sess.store) if not sess.read_only else 0
+            if not args.read_only:
+                with _hook_state_lock(data_dir, session_id):
+                    st = _load_hook_state(data_dir, session_id)
+                    if st.get("last_prefetch_ids") or st.get("last_prefetch_query"):
+                        st["last_prefetch_ids"] = []
+                        st["last_prefetch_query"] = ""
+                        _save_hook_state(data_dir, session_id, st)
             board_lines = [
                 f"- [{n.status}] {n.slot_id}: {n.title} — {n.summary}"
                 for n in sess.context.board.values()
             ]
             cards = list(sess.context.cards.values())
             card_lines = [f"- [{c.card_id}] {c.summary_stub}" for c in cards[-20:]]
-            if not sess.read_only:
-                sess.context._save_state()
             return {
                 "ok": True,
                 "synced_l5_to_l4": synced,
