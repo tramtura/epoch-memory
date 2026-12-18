@@ -14,7 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from epoch_memory import EpochRefoldCore, HippoGraphStore, MemorySession
+from epoch_memory import EpochRefoldCore, HippoGraphStore, MemorySession  # noqa: E402
 
 
 class _Clock:
@@ -400,7 +400,7 @@ def test_b1_l5_resync_does_not_refute_newer_session_fact(tmp_path):
             "category": "decision",
         })
     # Re-opening session S must NOT replay its already-synced REFUTED note and wipe T's fact!
-    with MemorySession(tmp_path, session_id="sess-S") as s2:
+    with MemorySession(tmp_path, session_id="sess-S"):
         pass
     store = HippoGraphStore(tmp_path / "hippograph.db")
     try:
@@ -697,8 +697,10 @@ def test_fable_p0_p1_hardening_cards_unicode_readonly_injection_supersede(tmp_pa
             t_store.advance_turn_tick(-5)
     finally:
         t_store.close()
-    e1 = EpochRefoldCore(); e1.on_session_start("team/alice", data_home=str(tmp_path))
-    e2 = EpochRefoldCore(); e2.on_session_start("team_alice", data_home=str(tmp_path))
+    e1 = EpochRefoldCore()
+    e1.on_session_start("team/alice", data_home=str(tmp_path))
+    e2 = EpochRefoldCore()
+    e2.on_session_start("team_alice", data_home=str(tmp_path))
     assert e1._state_path() != e2._state_path()
 
 
@@ -825,3 +827,253 @@ def test_opus_p1_card_id_stability_over_200_repeated_calls_and_corrupt_dict(tmp_
     sp.write_text(json.dumps({"version": 1, "epoch_idx": 2, "l4_synced": [1, 2]}), encoding="utf-8")
     bad.on_session_start("bad-dict", data_home=str(tmp_path / "bad"))
     assert bad.epoch_idx == 1
+
+
+def test_stability_a1_synthetic_user_isolation_wrappers_and_legacy_ledger(tmp_path):
+    from epoch_memory.epoch_refold import _FLAGLESS_NUDGE_TEXTS, _inspect_user_turn, _strip_user_wrappers
+
+    # Non-user returns "non_user"
+    assert _inspect_user_turn({"role": "assistant", "content": "hi"}) == ("non_user", "")
+    assert _inspect_user_turn({"role": "tool", "content": "ok"}) == ("non_user", "")
+
+    # Background notifications -> "bg"
+    for bg_msg in [
+        {"role": "user", "content": "[IMPORTANT: Background process 123 exited]"},
+        {"role": "user", "content": "[IMPORTANT: 2 background subagents completed]"},
+        {"role": "user", "content": "[IMPORTANT: Watch patterns disabled due to noise]"},
+        {"role": "user", "content": "[IMPORTANT: MCP servers have been reloaded]"},
+        {"role": "user", "content": "[EPOCH BRIDGE — Epoch 1] summary"},
+        {"role": "user", "content": "[ASYNC DELEGATION completed]"},
+        {"role": "user", "content": "todo snap", "_todo_snapshot_synthetic": True},
+        {"role": "user", "content": "done", "display_kind": "process_complete"},
+        {"role": "user", "content": "done", "display_kind": "async_delegation_complete"},
+        {"role": "user", "content": "switched", "display_kind": "model_switch"},
+        {"role": "user", "content": "[System note: interrupted]"},
+        {"role": "user", "content": "[OUT-OF-BAND USER MESSAGE (mid-turn):][/OUT-OF-BAND USER MESSAGE]"},
+        {"role": "user", "content": "[OUT-OF-BAND USER MESSAGE (truncated):]"},
+        {"role": "user", "content": "[System note: ok]\n\n[IMPORTANT: Background process finished]"},
+    ]:
+        assert _inspect_user_turn(bg_msg)[0] == "bg", bg_msg
+
+    # Live messages preserved & wrappers stripped cleanly
+    slash = "[IMPORTANT: The user has invoked the /deploy skill for background process monitoring]"
+    assert _inspect_user_turn({"role": "user", "content": slash}) == ("", slash)
+
+    oob_paired = (
+        "[OUT-OF-BAND USER MESSAGE (mid-turn):]\n"
+        "[System note: resumed]\n"
+        "Почини a[0]\n"
+        "[/OUT-OF-BAND USER MESSAGE]\n"
+        "[System: This conversation is now being answered on a different interface: tui.]"
+    )
+    assert _inspect_user_turn({"role": "user", "content": oob_paired}) == ("", "Почини a[0]")
+    assert _inspect_user_turn({"role": "user", "content": "[OUT-OF-BAND USER MESSAGE:]\n[System note: x]\nПочини a[0]"}) == ("", "Почини a[0]")
+
+    hud = "[Note: this message came from HUD mode — small window]\n\nПроверь статус"
+    assert _inspect_user_turn({"role": "user", "content": hud}) == ("", "Проверь статус")
+
+    skills = "[USER INITIATED SKILLS RELOAD:\n  - demo: parser [v2]\nUse skills_list to see the updated catalog.]\n\nЗапусти тест"
+    assert _inspect_user_turn({"role": "user", "content": skills}) == ("", "Запусти тест")
+
+    # Merged bridge (tail mention of [EPOCH BRIDGE must not be eaten!)
+    merged_tail = "Проверь почему [EPOCH BRIDGE] ломает леджер\n\n[EPOCH BRIDGE — Epoch 1] body\n\n--- [END EPOCH BRIDGE] ---\n\n"
+    assert _strip_user_wrappers(merged_tail).strip() == "Проверь почему [EPOCH BRIDGE] ломает леджер"
+
+    # Multimodal image-only with System note + surface_switch stays human ("", "")
+    mm = {
+        "role": "user",
+        "content": [
+            {"type": "text", "text": "[System note: arrived]"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            {"type": "text", "text": "[System: This conversation is now being answered on a different interface: desktop.]"},
+        ],
+    }
+    assert _inspect_user_turn(mm) == ("", "")
+
+    # auto_continue with prompt preserved; without prompt -> bg
+    assert _inspect_user_turn({"role": "user", "display_kind": "auto_continue", "content": "[System note: crashed]\n\nПродолжи"}) == ("", "Продолжи")
+    assert _inspect_user_turn({"role": "user", "display_kind": "auto_continue", "content": "[System note: crashed]"}) == ("bg", "")
+
+    # Nudges (flagged, [System: ...], all 5 flagless + trailing newline) -> "nudge"
+    assert _inspect_user_turn({"role": "user", "content": "x", "_declaration_guard_synthetic": True})[0] == "nudge"
+    assert _inspect_user_turn({"role": "user", "content": "[System: Continue with tools]"})[0] == "nudge"
+    for txt in _FLAGLESS_NUDGE_TEXTS:
+        assert _inspect_user_turn({"role": "user", "content": txt + "\n"})[0] == "nudge"
+
+    # Ledger scan: nudges do NOT split starts (final reply kept), bg DOES split starts without logging
+    eng = EpochRefoldCore(
+        synthetic_user_fn=lambda m: bool(m.get("_custom_bg")),
+        min_tail_user_messages=3,
+    )
+    eng.on_session_start("a1-ledger", data_home=str(tmp_path))
+    middle = [
+        {"role": "user", "content": "[System note: x]\n\nРеальная задача 1"},
+        {"role": "assistant", "content": "Предварительный ответ"},
+        {"role": "user", "content": "[System: продолжай]", "_autonomous_stop_synthetic": True},
+        {"role": "assistant", "content": "Финальный ответ 1"},
+        {"role": "user", "content": "[IMPORTANT: Background process 9 finished]"},
+        {"role": "assistant", "content": "Ack фона"},
+        {"role": "user", "content": "custom bg", "_custom_bg": True},
+        {"role": "assistant", "content": "Ack custom"},
+    ]
+    tail = [{"role": "user", "content": "Задача 2"}, {"role": "assistant", "content": "Ответ 2"}]
+    eng._extend_ledger(middle, tail)
+    assert len(eng.dialogue_ledger) == 1
+    assert "Реальная задача 1" in eng.dialogue_ledger[0]
+    assert "Финальный ответ 1" in eng.dialogue_ledger[0]
+    assert "Ack фона" not in eng.dialogue_ledger[0]
+
+    # _auto_summary filters synthetic + custom predicate + non_user
+    s_txt = eng._auto_summary([], middle, synthetic_fn=eng._synthetic_user_fn)
+    assert "Реальная задача 1" in s_txt and "Background process" not in s_txt and "custom bg" not in s_txt
+
+    # _render_ledger legacy filter preserves slash-skills and computes accurate denominator
+    eng.dialogue_ledger = [
+        "Turn #1 | User: «[IMPORTANT: Background process 1 done]» -> Assistant: «ok»",
+        "Turn #2 | User: «[IMPORTANT: The user has invoked /test]» -> Assistant: «ran»",
+        "Turn #3 | User: «[EPOCH BRIDGE — Epoch 1] x» -> Assistant: «y»",
+    ]
+    eng._ledger_turns = 3
+    rendered_ledger = eng._render_ledger()
+    assert "Background process" not in rendered_ledger
+    assert "EPOCH BRIDGE" not in rendered_ledger
+    assert "/test" in rendered_ledger
+    assert "(last 1 of 1)" in rendered_ledger
+
+
+def test_stability_a3_board_budget_14k_and_l4_persisted_status(tmp_path):
+    from epoch_memory.epoch_refold import BOARD_RENDER_MAX_CHARS
+
+    eng = EpochRefoldCore()
+    eng.on_session_start("a3-sess", data_home=str(tmp_path))
+    eng.handle_tool_call("commit_note", {"slot_id": "session.goal", "status": "CONFIRMED", "title": "Goal", "summary": "Keep board compact"})
+    for i in range(38):
+        eng.handle_tool_call("commit_note", {
+            "slot_id": f"S-{i:02d}",
+            "status": "CONFIRMED" if i % 3 else "HYPOTHESIS",
+            "title": f"Finding {i}",
+            "summary": f"Details {i} " + ("x" * 600),
+            "evidence_cards": [],
+        })
+    # Extreme 15K slot_id on REFUTED must NOT evict all normal slots
+    eng.handle_tool_call("commit_note", {
+        "slot_id": "R-" + ("z" * 15_000),
+        "status": "REFUTED",
+        "title": "Bad",
+        "summary": "Refuted claim",
+    })
+    board_txt = eng._render_board()
+    assert len(board_txt) <= BOARD_RENDER_MAX_CHARS
+    assert "FACT BOARD — CONFIRMED" in board_txt
+    assert "OPEN HYPOTHESES" in board_txt
+    assert "REFUTED (do NOT treat these as true)" in board_txt
+    assert "session.goal" in board_txt
+    assert "Finding 37" in board_txt  # normal recent slots survived!
+
+    # Empty title + non-empty summary has no leading ": " in L4; pinned -> persisted_to_l4=False; exists -> True
+    store = HippoGraphStore(tmp_path / "hippograph.db")
+    try:
+        store.remember("Pinned invariant", slot_id="pin.slot", category="decision", pinned=True)
+    finally:
+        store.close()
+    res_pin = json.loads(eng.handle_tool_call("commit_note", {
+        "slot_id": "pin.slot", "status": "CONFIRMED", "title": "", "summary": "Override attempt", "persist": True,
+    }))
+    assert res_pin["persisted_to_l4"] is False
+
+    res_ok = json.loads(eng.handle_tool_call("commit_note", {
+        "slot_id": "no-title", "status": "CONFIRMED", "title": "", "summary": "Only summary text", "persist": True,
+    }))
+    assert res_ok["persisted_to_l4"] is True
+    store = HippoGraphStore(tmp_path / "hippograph.db")
+    try:
+        hits = store.search("Only summary text")
+        assert len(hits) == 1 and not hits[0]["text"].startswith(": ")
+    finally:
+        store.close()
+
+
+def test_stability_a4_a5_session_board_isolation_and_prefold_warning(tmp_path):
+    # 1. Legacy l5_% migration on existing v3 DB with 'decayed' CHECK
+    db_path = tmp_path / "hippograph.db"
+    st = HippoGraphStore(db_path)
+    st.remember("Legacy board note", slot_id="leg-1", category="confirmed", rec_id="l5_legacy1234567890", session_id="old-s")
+    st.remember("Durable decision about zebra routing", slot_id="dec.zebra", category="decision", session_id="old-s")
+    st.close()
+
+    st2 = HippoGraphStore(db_path)
+    try:
+        row = st2.get("l5_legacy1234567890")
+        assert row is not None and row["category"] == "session_board"
+        hl_ids = [h["rec_id"] for h in st2.recent_highlights(limit=10)]
+        assert "l5_legacy1234567890" not in hl_ids
+        assert any(h["slot_id"] == "dec.zebra" for h in st2.recent_highlights(limit=10))
+
+        # 2. Cross-session sync_board_note isolation: A, B, anonymous, 3rd session C on B:N-01, v2 + REFUTED without orphans
+        assert st2.sync_board_note("Session A task alpha", slot_id="N-01", title="A1", session_id="sess-A", rec_id="l5_a1") == "written"
+        assert st2.sync_board_note("Session A task alpha", slot_id="N-01", title="A1", session_id="sess-A", rec_id="l5_a1") == "exists"
+        assert st2.sync_board_note("Session B task beta", slot_id="N-01", title="B1", session_id="sess-B", rec_id="l5_b1") == "written"
+        assert st2.sync_board_note("Anon task gamma", slot_id="N-01", title="AN1", session_id="", rec_id="l5_an1") == "written"
+
+        # Verify A is untouched, B is namespaced, anon is _anon:N-01
+        assert st2.get("l5_a1")["status"] == "active" and st2.get("l5_a1")["slot_id"] == "N-01"
+        assert st2.get("l5_b1")["status"] == "active" and st2.get("l5_b1")["slot_id"] == "sess-B:N-01"
+        assert st2.get("l5_an1")["status"] == "active" and st2.get("l5_an1")["slot_id"] == "_anon:N-01"
+
+        # 3rd-session collision on sess-C:X-1 -> deterministic alt_slot -> v2 -> REFUTED leaves 0 orphans & cleans _rec_ents
+        assert st2.sync_board_note("Holder A", slot_id="X-1", title="HA", session_id="sess-A", rec_id="l5_ha") == "written"
+        assert st2.sync_board_note("Holder C steals ns", slot_id="sess-B:X-1", title="HC", session_id="sess-C", rec_id="l5_hc") == "written"
+        assert st2.sync_board_note("B v1", slot_id="X-1", title="BV1", session_id="sess-B", rec_id="l5_bv1") == "written"
+        assert st2.sync_board_note("B v2", slot_id="X-1", title="BV2", session_id="sess-B", rec_id="l5_bv2") == "written"
+        assert st2.get("l5_bv1")["status"] == "superseded"
+        assert "l5_bv1" not in st2._rec_ents
+        assert st2.sync_board_note("B refuted", slot_id="X-1", title="BVR", session_id="sess-B", rec_id="l5_bvr", refuted=True) == "written"
+        assert st2.get("l5_bv2")["status"] == "refuted"
+        assert "l5_bv2" not in st2._rec_ents
+        assert st2.get("l5_ha")["status"] == "active" and st2.get("l5_hc")["status"] == "active"
+
+        # 3. exclude_categories in both FTS and Python BM25 + dense + PPR
+        st2.remember("Quartz gateway port 9443", slot_id="dec.quartz", category="decision", vec=[1.0, 0.0, 0.0])
+        st2.sync_board_note("Quartz gateway port 9443 temp board", slot_id="Q-1", title="Quartz", session_id="sess-A", rec_id="l5_q1")
+        hits_fts = st2.search("Quartz gateway", exclude_categories=("session_board",))
+        assert all(h["category"] != "session_board" for h in hits_fts)
+        assert any(h["slot_id"] == "dec.quartz" for h in hits_fts)
+        st2.fts_enabled = False
+        hits_py = st2.search("Quartz gateway", exclude_categories=("session_board",))
+        assert all(h["category"] != "session_board" for h in hits_py)
+        assert any(h["slot_id"] == "dec.quartz" for h in hits_py)
+    finally:
+        st2.close()
+
+    # 4. MemorySession prefetch hides foreign session_board; explicit hippo_search marks foreign_session
+    with MemorySession(tmp_path / "iso", session_id="sess-A") as sA:
+        sA.handle_tool_call("commit_note", {
+            "slot_id": "N-01", "status": "CONFIRMED", "title": "RRemDesk", "summary": "Unique token xyzzynavigator99", "persist": True,
+        })
+    with MemorySession(tmp_path / "iso", session_id="sess-B") as sB:
+        assert sB.prefetch("xyzzynavigator99") == ""
+        assert "xyzzynavigator99" not in sB.system_prompt_addition()
+        res = json.loads(sB.handle_tool_call("hippo_search", {"query": "xyzzynavigator99"}))
+        assert res["count"] == 1
+        hit = res["results"][0]
+        assert hit["foreign_session"] is True
+        assert hit["session_id"] == "sess-A"
+        assert hit["text"].startswith("[foreign session sess-A — reference only, not current task] ")
+
+    # 5. A5: prefold_warning=False suppresses select_context, aligns threshold_tokens=hard_ceiling, survives update_model()
+    with MemorySession(
+        tmp_path / "a5",
+        session_id="a5-off",
+        context_length=524_288,
+        high_water_tokens=180_000,
+        hard_ceiling_tokens=260_000,
+        prefold_warning=False,
+    ) as mem_off:
+        assert mem_off.context.threshold_tokens == 260_000
+        mem_off.context.update_model("other-model", 200_000)
+        assert mem_off.context.prefold_warning is False
+        assert mem_off.context.threshold_tokens == int(200_000 * 0.72)
+        msgs = [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "Hi"}]
+        out, st_off = mem_off.prepare_messages(msgs, current_tokens=120_000)
+        assert st_off["prefold_warning"] is False
+        assert len(out) == 2

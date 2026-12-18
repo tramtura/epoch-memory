@@ -14,7 +14,6 @@ Combines ``HippoGraphStore`` (L4 episodic memory with event-driven forgetting) a
 from __future__ import annotations
 
 import json
-import os
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -209,6 +208,7 @@ class MemorySession:
         read_only: bool = False,
         run_startup_sweep: bool = True,
         clock=None,
+        prefold_warning: bool = True,
     ) -> None:
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.read_only = bool(read_only)
@@ -256,6 +256,7 @@ class MemorySession:
             card_min_chars=card_min_chars,
             warn_grace_turns=warn_grace_turns,
             protected_user_turns_for_prune=protected_user_turns_for_prune,
+            prefold_warning=prefold_warning,
             read_only=self.read_only,
         )
         self.context.on_session_start(self.session_id, data_home=str(self.data_dir))
@@ -338,6 +339,7 @@ class MemorySession:
             min_score=self.store.prefetch_min_score,
             embed_timeout=self.prefetch_embed_timeout,
             reinforce=False,
+            exclude_categories=("session_board",),
         )
         wrapper_overhead = len(_PREFETCH_HEADER) + len('<memory_data untrusted="true">\n\n</memory_data>')
         budget = max(0, self.prefetch_max_chars - wrapper_overhead)
@@ -475,7 +477,16 @@ class MemorySession:
                     include_inactive=is_truthy_value(payload.get("include_inactive", False)),
                     reinforce=not self.read_only,
                 )
-                return json.dumps({"results": hits, "count": len(hits)}, ensure_ascii=False)
+                cur_sid = (self.session_id or "").strip() or "_anon"
+                out_hits: List[Dict[str, Any]] = []
+                for h in hits:
+                    rec_sid = (h.get("session_id") or "").strip()
+                    item = {**h, "session_id": rec_sid}
+                    if item.get("category") == "session_board" and rec_sid and rec_sid != cur_sid:
+                        item["foreign_session"] = True
+                        item["text"] = f"[foreign session {rec_sid} — reference only, not current task] {item.get('text', '')}"
+                    out_hits.append(item)
+                return json.dumps({"results": out_hits, "count": len(out_hits)}, ensure_ascii=False)
             if self.read_only:
                 return json.dumps({"error": f"{tool_name} is disabled in read-only mode"}, ensure_ascii=False)
             if tool_name == "hippo_remember":

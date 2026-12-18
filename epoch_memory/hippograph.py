@@ -16,6 +16,7 @@ unpinned records to ``status='decayed'`` (kept in the table, hidden from default
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -27,7 +28,7 @@ import uuid
 from array import array
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 try:  # numpy only accelerates the dense signal; the store works without it
     import numpy as np
@@ -182,6 +183,17 @@ def _clean_evidence(evidence: Any) -> List[str]:
         return []
     items = [evidence] if isinstance(evidence, str) else list(evidence)
     return [str(e).strip() for e in items if str(e).strip()]
+
+
+def _clean_categories(exclude_categories: Any) -> Tuple[str, ...]:
+    if isinstance(exclude_categories, str):
+        cat = exclude_categories.strip()
+        return (cat,) if cat else ()
+    return tuple(c.strip() for c in (exclude_categories or ()) if isinstance(c, str) and c.strip())
+
+
+def _like_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _fts_query(tokens: Iterable[str]) -> str:
@@ -381,6 +393,12 @@ class HippoGraphStore:
                 self._conn.execute(f"ALTER TABLE records ADD COLUMN {name} {ddl}")
         if "last_accessed_at" not in have:
             self._conn.execute("UPDATE records SET last_accessed_at = MAX(created_at, updated_at)")
+        if self._conn.execute(
+            r"SELECT 1 FROM records WHERE rec_id LIKE 'l5\_%' ESCAPE '\' AND category='confirmed' LIMIT 1"
+        ).fetchone():
+            self._conn.execute(
+                r"UPDATE records SET category='session_board' WHERE rec_id LIKE 'l5\_%' ESCAPE '\' AND category='confirmed'"
+            )
         table_sql = self._conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='records'").fetchone()[0]
         if "'decayed'" in table_sql:
             return
@@ -492,8 +510,86 @@ class HippoGraphStore:
             vec = self.embedder.embed(content) if self.embedder is not None else []
         with self._tx():
             return self._insert(content, slot_id=slot_id.strip(), title=title, category=category, status=status,
-                                location=location, session_id=session_id, rec_id=rec_id, vec=vec, pinned=pinned,
+                                location=location, session_id=session_id, rec_id=rec_id, vec=vec or (), pinned=pinned,
                                 evidence=evidence, apply_interference=apply_interference)
+
+    def _foreign_slot_taken(self, slot_id: str, sid: str) -> bool:
+        return self._conn.execute(
+            "SELECT 1 FROM records WHERE slot_id=? AND status='active' AND session_id!='' AND session_id!=? LIMIT 1",
+            (slot_id, sid),
+        ).fetchone() is not None
+
+    def sync_board_note(
+        self,
+        text: str,
+        *,
+        slot_id: str,
+        title: str = "",
+        location: str = "",
+        session_id: str = "",
+        rec_id: str = "",
+        refuted: bool = False,
+        evidence: Optional[Sequence[str]] = None,
+    ) -> str:
+        """Atomically mirror a session fact-board slot into L4 under BEGIN IMMEDIATE without TOCTOU or cross-session clobbering."""
+        content = (text or "").strip()
+        if not content:
+            raise ValueError("content is required")
+        slot_id = (slot_id or "").strip()
+        if not slot_id:
+            raise ValueError("slot_id is required")
+        title = (title or "").strip()
+        location = (location or "").strip()
+        rec_id = (rec_id or "").strip() or f"l5_{uuid.uuid4().hex[:16]}"
+        sid = (session_id or "").strip() or "_anon"
+        prefix = f"{sid}:"
+        ns_slot = slot_id if slot_id.startswith(prefix) else f"{prefix}{slot_id}"
+        own_slots = tuple(dict.fromkeys((slot_id, ns_slot)))
+        with self._lock:
+            if self._conn.execute("SELECT 1 FROM records WHERE rec_id=?", (rec_id,)).fetchone():
+                return "exists"
+        vec = self.embedder.embed(content) if self.embedder is not None else []
+        with self._tx():
+            if self._conn.execute("SELECT 1 FROM records WHERE rec_id=?", (rec_id,)).fetchone():
+                return "exists"
+            own_ns = self._conn.execute(
+                "SELECT 1 FROM records WHERE slot_id=? AND status='active' AND session_id=? LIMIT 1",
+                (ns_slot, sid),
+            ).fetchone()
+            l4_slot = ns_slot if (self._foreign_slot_taken(slot_id, sid) or own_ns) else slot_id
+            if self._foreign_slot_taken(l4_slot, sid):
+                digest = hashlib.sha1(f"{sid}|{slot_id}".encode("utf-8")).hexdigest()[:8]
+                alt_slot = f"{ns_slot}#{digest}"
+                l4_slot = f"{ns_slot}#{rec_id}" if self._foreign_slot_taken(alt_slot, sid) else alt_slot
+            marks = ",".join("?" * len(own_slots))
+            ns_like = f"{_like_escape(ns_slot)}#%"
+            rows = self._conn.execute(
+                f"SELECT rec_id, pinned FROM records WHERE status='active' AND "
+                f"(((slot_id IN ({marks}) OR slot_id LIKE ? ESCAPE '\\') AND session_id=?) "
+                f"OR (slot_id=? AND session_id=''))",
+                (*own_slots, ns_like, sid, l4_slot),
+            ).fetchall()
+            if any(int(r["pinned"] or 0) == 1 for r in rows):
+                return "pinned"
+            now = self._clock()
+            old_status = REFUTED if refuted else SUPERSEDED
+            reason = "refuted on session board" if refuted else "replaced by newer board note"
+            for r in rows:
+                self._mark(r["rec_id"], old_status, rec_id, reason, now)
+            self._insert(
+                content,
+                slot_id=l4_slot,
+                title=title,
+                category="session_board",
+                status=REFUTED if refuted else ACTIVE,
+                location=location,
+                session_id=sid,
+                rec_id=rec_id,
+                vec=vec or (),
+                evidence=evidence,
+                apply_interference=False,
+            )
+            return "written"
 
     def _insert(self, content: str, *, slot_id: str, title: str, category: str, status: str, location: str,
                 session_id: str, rec_id: str, vec: Sequence[float], pinned: bool = False,
@@ -528,7 +624,9 @@ class HippoGraphStore:
             if apply_interference:
                 self._apply_domain_interference(rec_id, entities)
         if blob is not None:
-            self._vecs[rec_id] = _unpack(blob)
+            unpacked = _unpack(blob)
+            if unpacked is not None:
+                self._vecs[rec_id] = unpacked
             self._dense_index.clear()
         return {"rec_id": rec_id, "superseded": superseded, "duplicate": False}
 
@@ -620,7 +718,8 @@ class HippoGraphStore:
 
     def search(self, query: str, *, limit: int = 6, include_inactive: bool = False,
                query_vec: Optional[Sequence[float]] = None, embed_timeout: Optional[float] = None,
-               reinforce: bool = False, min_score: float = 0.0) -> List[Dict[str, Any]]:
+               reinforce: bool = False, min_score: float = 0.0,
+               exclude_categories: Sequence[str] = ()) -> List[Dict[str, Any]]:
         """Hybrid recall. ``include_inactive=False`` (default) can never return superseded/refuted/decayed records.
         Active scores are weighted by memory strength. ``min_score`` drops weak hits (blind prefetch uses a high
         bar). Only a deliberate lookup passes ``reinforce=True``: injected-but-unused facts must not be rewarded."""
@@ -631,16 +730,27 @@ class HippoGraphStore:
             query_vec = self.embedder.embed(query, timeout=embed_timeout) if self.embedder is not None else []
         if not q_tokens and not (query_vec and any(query_vec)):
             return []
+        exclude_cats = _clean_categories(exclude_categories)
         with self._lock:
             self._sync_external_changes()
-            lexical = self._lexical(q_tokens, include_inactive) if q_tokens else {}
-            dense = self._dense(query_vec, include_inactive)
-            q_ents = set(extract_entities(query)) | {t for t in q_tokens if t in self._ent_recs}
+            excluded_ids: Optional[Set[str]] = None
+            if exclude_cats:
+                marks = ",".join("?" * len(exclude_cats))
+                excluded_ids = {
+                    r[0] for r in self._conn.execute(f"SELECT rec_id FROM records WHERE category IN ({marks})", exclude_cats)
+                }
+            lexical = self._lexical(q_tokens, include_inactive, exclude_categories=exclude_cats) if q_tokens else {}
+            dense = self._dense(query_vec or (), include_inactive, excluded_ids=excluded_ids)
+            q_ents = set(extract_entities(query)) | {
+                t for t in q_tokens if self._entity_has_visible(t, excluded_ids)
+            }
             # In pure semantic/CJK recall (no lexical hits and no query entities), avoid self-seeding PPR from
             # dense hits so an entity-bearing weak hit cannot outrank a high-cosine entity-free exact match.
-            ppr = {} if (dense and not lexical and not q_ents) else self._ppr(query, q_tokens, lexical, dense)
+            ppr = {} if (dense and not lexical and not q_ents) else self._ppr(
+                query, q_tokens, lexical, dense, excluded_ids=excluded_ids
+            )
             candidates = set(lexical) | set(dense) | set(ppr)
-            rows = self._fetch_candidates(candidates, include_inactive)
+            rows = self._fetch_candidates(candidates, include_inactive, exclude_categories=exclude_cats)
             tick = self.current_tick()
         if not rows:
             return []
@@ -816,16 +926,26 @@ class HippoGraphStore:
                 self._mark(rec_id, DECAYED, None, "decayed: strength below threshold", stamp)
         return len(stale)
 
-    def recent_highlights(self, limit: int = 5, max_chars: int = 900) -> List[Dict[str, Any]]:
+    def recent_highlights(
+        self,
+        limit: int = 5,
+        max_chars: int = 900,
+        *,
+        exclude_categories: Sequence[str] = ("session_board",),
+    ) -> List[Dict[str, Any]]:
         """Newest still-strong (>= 0.25) ACTIVE records for the Start-of-Session push; ``max_chars`` caps the
         total text so the push stays a few lines."""
         if limit <= 0 or max_chars <= 0:
             return []
+        exclude_cats = _clean_categories(exclude_categories)
+        cat_clause = f" AND category NOT IN ({','.join('?' * len(exclude_cats))})" if exclude_cats else ""
         with self._lock:
             tick = self.current_tick()
             rows = self._conn.execute(
-                f"SELECT {_COLUMNS} FROM records WHERE status='active' ORDER BY created_tick DESC, rowid DESC LIMIT ?",
-                (max(50, limit * 10),)).fetchall()
+                f"SELECT {_COLUMNS} FROM records WHERE status='active'{cat_clause} "
+                f"ORDER BY created_tick DESC, rowid DESC LIMIT ?",
+                (*exclude_cats, max(50, limit * 10)),
+            ).fetchall()
         out: List[Dict[str, Any]] = []
         budget = max_chars
         for row in rows:
@@ -839,40 +959,79 @@ class HippoGraphStore:
                 break
         return out
 
-    def _fetch_candidates(self, rec_ids: Iterable[str], include_inactive: bool) -> Dict[str, sqlite3.Row]:
+    def _fetch_candidates(
+        self,
+        rec_ids: Iterable[str],
+        include_inactive: bool,
+        exclude_categories: Sequence[str] = (),
+    ) -> Dict[str, sqlite3.Row]:
         """THE status gate: every signal funnels through here, so inactive records cannot leak."""
         ids = list(rec_ids)
+        exclude_cats = _clean_categories(exclude_categories)
+        cat_clause = f" AND category NOT IN ({','.join('?' * len(exclude_cats))})" if exclude_cats else ""
         out: Dict[str, sqlite3.Row] = {}
         for start in range(0, len(ids), 500):
             chunk = ids[start:start + 500]
             marks = ",".join("?" * len(chunk))
             gate = "" if include_inactive else " AND status='active'"
-            for row in self._conn.execute(f"SELECT {_COLUMNS} FROM records WHERE rec_id IN ({marks}){gate}", chunk):
+            for row in self._conn.execute(
+                f"SELECT {_COLUMNS} FROM records WHERE rec_id IN ({marks}){gate}{cat_clause}",
+                (*chunk, *exclude_cats),
+            ):
                 out[row["rec_id"]] = row
         return out
 
     # lexical (BM25) ---------------------------------------------------------
 
-    def _lexical(self, q_tokens: List[str], include_inactive: bool, n: int = 100) -> Dict[str, float]:
+    def _lexical(
+        self,
+        q_tokens: List[str],
+        include_inactive: bool,
+        n: int = 100,
+        exclude_categories: Sequence[str] = (),
+    ) -> Dict[str, float]:
         if self.fts_enabled:
             try:
-                return self._lexical_fts(q_tokens, include_inactive, n)
+                return self._lexical_fts(q_tokens, include_inactive, n, exclude_categories=exclude_categories)
             except sqlite3.OperationalError as exc:
                 logger.debug("hippograph FTS query failed (%s); Python BM25 fallback", exc)
-        return self._lexical_python(q_tokens, include_inactive, n)
+        return self._lexical_python(q_tokens, include_inactive, n, exclude_categories=exclude_categories)
 
-    def _lexical_fts(self, q_tokens: List[str], include_inactive: bool, n: int) -> Dict[str, float]:
+    def _lexical_fts(
+        self,
+        q_tokens: List[str],
+        include_inactive: bool,
+        n: int,
+        exclude_categories: Sequence[str] = (),
+    ) -> Dict[str, float]:
         gate = "" if include_inactive else " AND r.status='active'"
+        exclude_cats = _clean_categories(exclude_categories)
+        cat_clause = f" AND r.category NOT IN ({','.join('?' * len(exclude_cats))})" if exclude_cats else ""
         rows = self._conn.execute(
             "SELECT f.rec_id AS rec_id, bm25(records_fts, 0.0, 2.0, 1.0, 1.5) AS s FROM records_fts f "
-            f"JOIN records r ON r.rec_id = f.rec_id WHERE records_fts MATCH ?{gate} ORDER BY s LIMIT ?",
-            (_fts_query(q_tokens), n)).fetchall()
+            f"JOIN records r ON r.rec_id = f.rec_id WHERE records_fts MATCH ?{gate}{cat_clause} ORDER BY s LIMIT ?",
+            (_fts_query(q_tokens), *exclude_cats, n),
+        ).fetchall()
         return self._normalise({r["rec_id"]: -float(r["s"]) for r in rows})
 
-    def _lexical_python(self, q_tokens: List[str], include_inactive: bool, n: int) -> Dict[str, float]:
-        gate = "" if include_inactive else " WHERE status='active'"
+    def _lexical_python(
+        self,
+        q_tokens: List[str],
+        include_inactive: bool,
+        n: int,
+        exclude_categories: Sequence[str] = (),
+    ) -> Dict[str, float]:
+        clauses: List[str] = []
+        params: List[Any] = []
+        if not include_inactive:
+            clauses.append("status='active'")
+        exclude_cats = _clean_categories(exclude_categories)
+        if exclude_cats:
+            clauses.append(f"category NOT IN ({','.join('?' * len(exclude_cats))})")
+            params.extend(exclude_cats)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         docs = []
-        for row in self._conn.execute(f"SELECT rec_id, title, text, entities_json FROM records{gate}"):
+        for row in self._conn.execute(f"SELECT rec_id, title, text, entities_json FROM records{where}", params):
             toks = tokenize(row["title"]) * 2 + tokenize(row["text"]) + tokenize(" ".join(json.loads(row["entities_json"])))
             docs.append((row["rec_id"], toks))
         if not docs:
@@ -917,7 +1076,13 @@ class HippoGraphStore:
                 self._vecs[row["rec_id"]] = vec
         self._vecs_loaded = True
 
-    def _dense(self, query_vec: Sequence[float], include_inactive: bool, n: int = 50) -> Dict[str, float]:
+    def _dense(
+        self,
+        query_vec: Sequence[float],
+        include_inactive: bool,
+        n: int = 50,
+        excluded_ids: Optional[Set[str]] = None,
+    ) -> Dict[str, float]:
         """Cosine of unit vectors (the embedder normalises). Zero/absent query vector => no dense signal."""
         if not query_vec or not any(query_vec):
             return {}
@@ -930,13 +1095,17 @@ class HippoGraphStore:
         ids, matrix = self._dense_index[dim]
         if not ids:
             return {}
-        if matrix is not None:
+        if matrix is not None and np is not None:
             sims = matrix @ np.asarray(query_vec, dtype=np.float32)
             pairs = zip(ids, (float(x) for x in sims))
         else:
             pairs = ((rid, sum(a * b for a, b in zip(self._vecs[rid], query_vec))) for rid in ids)
         floor = self.dense_min_cosine
-        kept = sorted(((rid, s) for rid, s in pairs if s >= floor), key=lambda kv: -kv[1])[: n * 2]
+        excl = excluded_ids or ()
+        kept = sorted(
+            ((rid, s) for rid, s in pairs if s >= floor and rid not in excl),
+            key=lambda kv: -kv[1],
+        )[: n * 2]
         if not include_inactive and kept:  # keep the dense top-n ACTIVE-only so inactive ones can't crowd it out
             alive = self._fetch_candidates([rid for rid, _ in kept], False)
             kept = [(rid, s) for rid, s in kept if rid in alive]
@@ -944,25 +1113,52 @@ class HippoGraphStore:
 
     # entity graph PPR ---------------------------------------------------------
 
-    def _ppr(self, query: str, q_tokens: List[str], lexical: Dict[str, float], dense: Dict[str, float]) -> Dict[str, float]:
+    def _entity_has_visible(self, ent: str, excluded_ids: Optional[Set[str]]) -> bool:
+        recs = self._ent_recs.get(ent)
+        if not recs:
+            return False
+        if not excluded_ids:
+            return True
+        return any(r not in excluded_ids for r in recs)
+
+    def _visible_entity_neighbours(self, ent: str, excluded_ids: Optional[Set[str]]) -> List[str]:
+        recs = sorted(self._ent_recs.get(ent, ()))
+        if excluded_ids:
+            recs = [r for r in recs if r not in excluded_ids]
+        return [f"R:{r}" for r in recs[:_PPR_HUB_FANOUT]]
+
+    def _ppr(
+        self,
+        query: str,
+        q_tokens: List[str],
+        lexical: Dict[str, float],
+        dense: Dict[str, float],
+        excluded_ids: Optional[Set[str]] = None,
+    ) -> Dict[str, float]:
         """HippoRAG-2 style Personalized PageRank (damping 0.85) over the bipartite record<->entity graph of
         ACTIVE records, restricted to the neighbourhood of the seeds to stay in single-digit milliseconds."""
         if not self._ent_recs:
             return {}
+        excl = excluded_ids or ()
         seeds: Dict[str, float] = {}
         for ent in set(extract_entities(query)) | {t for t in q_tokens if t in self._ent_recs}:
-            if ent in self._ent_recs:
-                seeds[f"E:{ent}"] = 1.0 / math.sqrt(max(1, len(self._ent_recs[ent])))
+            recs = self._ent_recs.get(ent)
+            if not recs:
+                continue
+            deg = sum(1 for r in recs if r not in excl) if excl else len(recs)
+            if not deg:
+                continue
+            seeds[f"E:{ent}"] = 1.0 / math.sqrt(deg)
         anchors = sorted({**lexical, **dense}.items(), key=lambda kv: -kv[1])[:5]
         for rank, (rec_id, _) in enumerate(anchors):
-            if rec_id in self._rec_ents:
+            if rec_id in self._rec_ents and rec_id not in excl:
                 seeds[f"R:{rec_id}"] = seeds.get(f"R:{rec_id}", 0.0) + 0.25 / (rank + 1)
         if not seeds:
             return {}
         total = sum(seeds.values())
         seeds = {k: v / total for k, v in seeds.items()}
 
-        adjacency = self._local_subgraph(seeds)
+        adjacency = self._local_subgraph(seeds, excluded_ids=excluded_ids)
         rank_vec = dict(seeds)
         for _ in range(30):
             nxt = {node: (1 - _PPR_DAMPING) * seeds.get(node, 0.0) for node in adjacency}
@@ -981,11 +1177,15 @@ class HippoGraphStore:
             rank_vec = nxt
             if delta < 1e-5:
                 break
-        scores = {n[2:]: s for n, s in rank_vec.items() if n.startswith("R:")}
+        scores = {n[2:]: s for n, s in rank_vec.items() if n.startswith("R:") and n[2:] not in excl}
         scores = self._normalise(dict(sorted(scores.items(), key=lambda kv: -kv[1])[:50]))
         return {k: v for k, v in scores.items() if v >= 0.05}
 
-    def _local_subgraph(self, seeds: Dict[str, float]) -> Dict[str, List[str]]:
+    def _local_subgraph(
+        self,
+        seeds: Dict[str, float],
+        excluded_ids: Optional[Set[str]] = None,
+    ) -> Dict[str, List[str]]:
         adjacency: Dict[str, List[str]] = {}
         frontier = list(seeds)
         for _ in range(3):
@@ -996,7 +1196,7 @@ class HippoGraphStore:
                 if len(adjacency) >= _PPR_MAX_NODES:
                     break
                 if node.startswith("E:"):
-                    neighbours = [f"R:{r}" for r in sorted(self._ent_recs.get(node[2:], ()))[:_PPR_HUB_FANOUT]]
+                    neighbours = self._visible_entity_neighbours(node[2:], excluded_ids)
                 else:
                     neighbours = [f"E:{e}" for e in sorted(self._rec_ents.get(node[2:], ()))]
                 adjacency[node] = neighbours
