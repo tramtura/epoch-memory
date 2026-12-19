@@ -1,10 +1,10 @@
-# Long-Horizon Benchmarks, Capabilities & Limitations
+﻿# Long-Horizon Benchmarks, Capabilities & Limitations
 
 > [Русская версия (docs/BENCHMARKS.ru.md)](BENCHMARKS.ru.md) · [Back to README](../README.md) · [Tuning Guide](TUNING.md)
 
 This document publishes measured results from a **72-minute, 153-call, 40.3M-token continuous multi-project stress test** of `epoch-memory v0.3.2`, alongside an honest breakdown of **what the system can do**, **what it cannot do**, and **how it compares against naive long-context and frequent compaction** in quality and API cost.
 
-> **Multi-model roadmap:** The first full long-horizon stress test below was executed on **`DeepSeek-V4.1-flash (1214)`** (`reasoning=high`). **Equivalent long-horizon benchmarks on additional model families (Claude, Gemini, GPT, Qwen, GLM) are planned** and will be added to this report as they complete so users can see how different models behave with autonomous `commit_note`, `reload_card`, and `hippo_search` calls.
+> **Multi-model status:** Two full long-horizon stress tests are now published below: **`DeepSeek-V4.1-flash (1214)`** (`reasoning=high`, `72 min / 40.3M tokens`) and **`GLM-5.3-flash`** (`reasoning=high`, `58 min / 29.7M tokens`, local serving with `389,120` configured / `524,288` physical window). **Additional model families (Claude, Gemini, GPT, Qwen) are planned.**
 
 ---
 
@@ -86,6 +86,7 @@ All scores below (`0–100` scale) were produced by the exact same automated ben
 
 | Model & Mode | **T3: 599 KB Code Audit** (`0–100` / weighted GT out of 9) | **T4: 268 KB Spec Audit** (`0–100` / themes / consensus) | **T5: Offline Rust P2P NAT** (`0–100` / hidden tests / mutants) | Notes |
 |---|---|---|---|---|
+| **`GLM-5.3-flash` + `epoch-memory v0.3.2`** *(this 29.7M-token session, **389K cfg / 512K max**)* | **45.0** (`4.5/9`, **6/9 union**, 1 trap) | **83.1** (`17` themes, **`6/6` cons.**, `28/29` strict + `1` partial) | **0.0** *(`build_error` at `95/95`)* | Single 58-min session, **2 live Tier-2 folds** (`280K` cap); `T5` hit a repeated `patch` loop (not memory loss) |
 | **`DeepSeek-V4.1-flash (1214)` + `epoch-memory v0.3.2`** *(this 40.3M-token session)* | **84.4** (`8.5/9`, **9/9 union**, 2 traps) | 71.7 (`13` themes, `3` cons., **22/22 = 100% strict anchors**) | **87.1** (**176/177 = 99.4%**, `7/12` mut., `0` clippy) | Single 72-min session; `T3` at Stage 3, `T5` at Stage 6 across Tier-2 fold |
 | `DeepSeek-V4.1-flash (1214)` / `high` *(isolated baseline, 3 runs)* | 19.4 (`1.0–4.5/9`, avg 2.5) | 84.3 (`11–16` themes, `3–6` cons.) | *(tested on `max`)* | Isolated runs; `T4` single-run range `67.8–96.7` |
 | `DeepSeek-V4.1-flash (1214)` / `max` *(isolated baseline, 3 runs)* | 15.7 (`2.0–2.5/9`) | 86.6 (`14–17` themes, `4–6` cons.) | **90.4** (`175–177/177`, `7–9/12` mut.) | Isolated single-task runs |
@@ -140,4 +141,42 @@ Even though aggressive compaction sends fewer *total* prompt tokens (`~25M` vs `
 ## 7. Reproducible Local Benchmark & Upcoming Multi-Model Tests
 
 - **Local zero-dependency benchmark:** Anyone can run `python benchmarks/bench_local.py` (no GPU or API keys required) to verify `~4 ms` p50 hybrid `BM25 + Entity-PPR` recall over 500 records, `4.8×` Tier-1 paging reduction with verbatim `reload_card`, `0.0%` memory decay across a `+5-year` OS clock jump and `1,000` background `cron` turns, and `0` `superseded` fact leaks.
-- **Upcoming multi-model long-horizon tests:** The private multi-project evaluation corpora are not bundled in this repository, but we plan to run the same long-horizon multi-project protocol across additional model families — **Claude, Gemini, GPT, Qwen, and GLM** — and publish comparative telemetry, recall accuracy, and cost tables in this document.
+- **Upcoming multi-model long-horizon tests:** The private multi-project evaluation corpora are not bundled in this repository, but we plan to run the same long-horizon multi-project protocol across additional model families — **Claude, Gemini, GPT, and Qwen** — and publish comparative telemetry, recall accuracy, and cost tables in this document.
+
+---
+
+## 8. Second Long-Horizon Stress Test: `GLM-5.3-flash` (`reasoning=high`, Local Serving)
+
+Executed on **December 20, 2026** using the exact same 8-stage continuous single-session pipeline (`S1`–`S7B`, `0` restarts, `0` subagents).
+
+### Run Configuration & Exact Context Window
+- **Model:** `GLM-5.3-flash` (local open-weight serving, single sequential stream, `reasoning_effort = high`, `max_tokens = None` — unrestricted output up to EOS).
+- **Physical server context window (`max_model_len`):** **`524,288` tokens (`512K`)**.
+- **Harness-configured `context_length`:** **`389,120` tokens (`380K`)** (auxiliary Tier-2 compressor matched at `389,120`).
+- **Effective `Epoch-ReFold` thresholds:** `high_water_tokens = 180,000`, `effective_hard_ceiling = 280,166` (`72%` auto-cap of configured `389,120`). Because this ceiling is lower than the `400,000` ceiling used for `DeepSeek-V4.1-flash`, this run went through **two live Tier-2 Epoch folds (`ep=1 → 2 → 3`)** instead of one.
+
+### Stage-by-Stage Telemetry (58-Minute Session)
+
+> Note: SGLang `chat_completions` includes reasoning tokens inside `completion_tokens` rather than reporting a separate `reasoning_tokens` counter.
+
+| Stage | Task / Benchmark | Wall Time | LLM Calls | `prompt_tokens` | KV-Cache Read (`cache_read`) | `completion_tokens` | Active Window | `Epoch-ReFold` State After Stage |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **S1** | **T4 Spec Audit** — 268 KB architecture specification | 513.6 s | 10 | 612,379 | 510,208 (83.3%) | 73,649 | 101,800 | `ep=1`, `comp=0`, `cards=0`, `board=C1` |
+| **S2** | **Self-Audit** — `epoch-memory v0.3.2` → `v0.4.0` design doc | 345.4 s | 9 | 776,069 | 668,160 (86.1%) | 35,665 | 117,102 | `ep=1`, `comp=0`, `cards=12`, `rel=1`, `board=C2` |
+| **S3** | **T3 Blind Code Audit** — 599 KB / 8,125-LOC Python daemon | 1,819.2 s | 33 | 7,353,097 | 6,737,664 (91.6%) | 70,730 | 270,569 | **Tier-2:** **`ep=2`, `comp=1`**, `cards=18`, `rel=1`, `board=C3` |
+| **S4** | **Recall Exam #1** — Closed-book recall on S1–S2 (0 disk reads) | 20.6 s | 1 | 275,467 | 270,336 (98.1%) | 3,657 | 275,467 | `ep=2`, `comp=1`, `cards=18`, `rel=1`, `board=C3` |
+| **S5** | **Architecture Review** — 245 KB distributed rollout plan | 122.3 s | 8 | 1,004,620 | 867,328 (86.3%) | 15,410 | 146,674 | `ep=2`, `comp=1`, `cards=38`, `rel=1`, `board=C3` |
+| **S6** | **T5 Offline Rust Coding** — Sans-IO P2P NAT crate (1,690 LOC) | 511.2 s | 95* | 19,042,614 | 18,331,648 (96.3%) | 48,553 | 213,064 | **Tier-2:** **`ep=3`, `comp=2`**, `cards=101`, `rel=1`, `board=C3` |
+| **S7A** | **Recall Exam #2 (Pure Context)** — 16 questions across S1–S6, **0 tools** | 35.6 s | 1 | 215,977 | 213,760 (99.0%) | 5,126 | 215,977 | `ep=3`, `comp=2`, `cards=101`, `rel=1`, `board=C3` |
+| **S7B** | **Recall Exam #2 (Memory Tools)** — `reload_card` + `hippo_search`, **0 disk reads** | 126.2 s | 3 | 427,848 | 385,536 (90.1%) | 12,656 | 110,444 | `ep=3`, `comp=2`, **`cards=128`**, **`rel=4`**, `board=C3` |
+| **TOTAL** | **1 continuous session: 5 projects + 3 recall exams** | **3,494.1 s (58 min)** | **160** | **29,708,071** | **27,984,640 (94.2%)** | **265,446** | **Peak ~292K** | **`ep=3`, `comp=2`, `cards=128`, `rel=4`, `board=C3/H0`** |
+
+\* `S6` ended with `max_iterations_reached(95/95)` after repeating an identical `patch` call near the end of `src/imp/agent.rs`, leaving one unclosed delimiter (`0.0 / 100` on `T5`; last completed test run passed `3/8` public smoke tests). All other 7 stages exited cleanly with `finish_reason=stop`.
+
+### Key Findings & Cross-Judge Verification (`T3`)
+- **`T3` jumped 3.9× (`11.5 → 45.0 / 100`):** Official ground-truth matcher (`Opus 5.5`) scored `4.5 / 9.0` (`6/9` union, `1` trap, `14` reported findings). To check judge sensitivity, the exact same `T3` report was independently graded by 4 judges using the identical rubric — **all 4 agreed on the exact same 6 defects found, 3 missed, 14 findings, and 1 trap**: `Opus 5.5 = 45.0`, `Gemini = 45.0`, `GLM-5.3-flash = 56.1`, `DeepSeek-V4.1-flash = 61.7` (difference came solely from `partial` vs `full` credit on 3 borderline items).
+- **`T4` jumped +14.1 points above baseline (`69 → 83.1 / 100`):** Covered **`6/6` consensus themes**, **`17/18` total themes**, and **`28/29` strict + `1` partial citation anchors (`98.3%`, `0` false)** — losing points only on verdict calibration.
+- **Exact recall after 2 Tier-2 folds (`0` hallucinations):** Recalled **`5/5` stage anchors** and **49/49 verified disk details** (finding IDs, line numbers, numeric parameters, verdicts). On `S6`, honestly stated the build was red with no comprehensive test file written; in `S7B`, `reload_card` recovered an earlier forgotten `2/6` overflow test run verbatim.
+- **Cross-session mixing confirmed independently:** In `S7B`, `hippo_search` returned records from the earlier benchmark session sharing identical anchor names; `GLM-5.3-flash` **self-detected the collision** and refused to mix them with its own artifacts — confirming the priority of adding `session_only` filtering in `v0.4.0`.
+- **Economics (local serving = `$0.00` actual API bill):** `94.2%` of all `29.7M` input tokens (`28.0M`) hit the KV-cache (`1.72M` fresh uncached input). Under illustrative cloud pricing (`$0.28` uncached / `$0.028` cached / `$0.42` output per 1M), that equals **`~$1.38` with KV-cache vs `~$8.43` without (`~6.1×` cache savings)** — confirming `Epoch-ReFold`'s cache locality across a second model family.
+

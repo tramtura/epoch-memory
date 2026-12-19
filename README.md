@@ -1,4 +1,4 @@
-# epoch-memory
+﻿# epoch-memory
 
 **Human-Inspired Event-Driven Episodic Memory (`HippoGraph L4`) & Demand-Driven Context Paging (`Epoch-ReFold L3/L5`) for Open AI Agent Harnesses.**
 
@@ -107,7 +107,14 @@ In a single continuous **72-minute session** (`153` LLM calls, `0` restarts, `0`
 - **Zero coding degradation across Tier-2 folding (`T5`, offline Rust P2P NAT crate):** **`87.1 / 100`** (**`176 / 177 = 99.4%`** hidden tests, `0` `clippy` warnings, `0` `unsafe`) on Stage 6 after 40+ minutes of task switching.
 - **Exact recall & zero hallucinations:** **5/5** stage anchors, numeric parameters, method line numbers, and protocol timers recalled in pure context (`0` tools); verbatim full `cargo test` and report logs restored via `reload_card` (`0` disk reads); honest `"I don't remember"` on 2 unlogged draft details.
 
-> **Honest boundaries & roadmap:** `epoch-memory` gives agents **effectively unbounded session longevity**, *not* a larger raw single-turn physical attention window; unlogged micro-details do not survive Tier-2 folds verbatim, and recall discipline depends on model tool-use quality (see full limits and `v0.4.0` fixes in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)). **Equivalent long-horizon benchmarks on additional model families (Claude, Gemini, GPT, Qwen, GLM) are planned** and will be added to [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+### Second Multi-Model Stress Test (`GLM-5.3-flash`, `reasoning=high`, Local Serving)
+In the same 8-stage continuous session (`58 min`, `160` calls, `29.7M` `prompt_tokens`, **`94.2%` KV-cache hit**, **window: `389,120` configured / `524,288` physical `max_model_len`**, effective thresholds `180K / 280K` → **2 live Tier-2 folds**):
+- **`T3` blind code audit jumped 3.9×:** **`45.0 / 100`** (`4.5/9`, `6/9` union, `1` trap) vs `11.5` isolated (`high`); verified identically across 4 judges (`Opus 5.5 = 45.0`, `Gemini = 45.0`, `GLM = 56.1`, `DeepSeek = 61.7`).
+- **`T4` spec audit jumped +14.1 points:** **`83.1 / 100`** (`6/6` consensus, `17/18` themes, `28/29` strict + `1` partial anchors) vs `69` isolated average.
+- **`T5` Rust coding:** **`0.0 / 100`** — hit `95/95` iterations due to a repeated identical `patch` loop (not memory loss; honest recall confirmed the red build with `0` hallucinations).
+- **Recall:** `5/5` stage anchors and `49/49` disk-checked details exact after 2 Tier-2 folds; model self-detected cross-session anchor collisions in `hippo_search`. Full breakdown: [docs/BENCHMARKS.md](docs/BENCHMARKS.md#8-second-long-horizon-stress-test-glm-53-flash-reasoninghigh-local-serving).
+
+> **Honest boundaries & roadmap:** `epoch-memory` gives agents **effectively unbounded session longevity**, *not* a larger raw single-turn physical attention window; unlogged micro-details do not survive Tier-2 folds verbatim, and recall discipline depends on model tool-use quality (see full limits and `v0.4.0` fixes in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)). **Additional model families (Claude, Gemini, GPT, Qwen) are planned** and will be added to [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ### Reproducible Local Benchmark (Zero Dependencies)
 No GPU or API keys needed — verifies `~4ms` p50 hybrid search over 500 records, `4.8×` Tier 1 reduction with verbatim card reload, `0.0%` loss across `+5-year` OS clock jump & `1,000` non-interactive `cron` turns, and `0` superseded leaks:
@@ -206,3 +213,4 @@ node --check adapters/opencode/index.js
 ## License
 
 Licensed under the [Apache License 2.0](LICENSE). Copyright 2026 `tramtura`.
+
