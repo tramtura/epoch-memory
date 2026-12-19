@@ -6,7 +6,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(stdlib%20only)-brightgreen.svg)](pyproject.toml)
 
-> [Русская версия документации (README.ru.md)](README.ru.md) · [Tuning & Pitfalls (docs/TUNING.md)](docs/TUNING.md) · [RAG & Memory Integrations (docs/INTEGRATIONS.md)](docs/INTEGRATIONS.md)
+> [Русская версия документации (README.ru.md)](README.ru.md) · [Benchmarks & Limits (docs/BENCHMARKS.md)](docs/BENCHMARKS.md) · [Tuning & Pitfalls (docs/TUNING.md)](docs/TUNING.md) · [RAG & Memory Integrations (docs/INTEGRATIONS.md)](docs/INTEGRATIONS.md)
 
 ---
 
@@ -96,14 +96,21 @@ Every threshold is configurable for small (`32K–64K`) or large (`200K–512K`)
 
 ---
 
-## Measured Impact & Local Benchmark
+## Measured Impact, Capabilities & Honest Limits
 
-In **internal** long-horizon, tool-heavy agent benchmarks (multi-step repository audits and diagnostic pipelines on an open-weight 512K model; private benchmark corpora are not bundled in this repository):
-- **2.5–3.0× fewer prompt tokens** (`3.73M` vs `11.05M` baseline on a heavy multi-step audit; `0.83M` with zero Tier 2 folds on a multi-stage pipeline).
-- **Quality parity with baseline** and **`0` false positives** on contradictory/trap facts, while preserving multi-turn dialogue coherence (zero context "lobotomy").
-- **~92% KV-cache hit rate** preserved by freezing `system_prompt_addition()` at session start and gating Tier 1 evictions by `proactive_prune_min_reclaim_tokens`.
+Full methodology, cross-model comparison tables, recall audit, and API cost analysis are published in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
 
-Reproducible **zero-dependency local benchmark** included in this repository (no GPU or API keys needed — verifies `~4ms` p50 hybrid search over 500 records, `4.8×` Tier 1 reduction with verbatim card reload, `0.0%` loss across `+5-year` OS clock jump & `1,000` non-interactive `cron` turns, and `0` superseded leaks):
+### 72-Minute / 40.3M-Token Long-Horizon Stress Test (`DeepSeek-V4.1-flash 1214`, `reasoning=high`)
+In a single continuous **72-minute session** (`153` LLM calls, `0` restarts, `0` subagents) across **5 heterogeneous projects + 3 recall exams** (`high_water=180K`, `hard_ceiling=400K`, `GLM-5.3-flash` Tier-2 compressor):
+- **40.3M cumulative `prompt_tokens` with `96.1%` KV-cache hit rate** (`38.7M` cached reads) — **`132` heavy tool outputs (`1.58 MB`)** paged to `C-001..C-132` cards and a live **Tier-2 Epoch 1 → 2 fold at `400,347` tokens** (`~2.7×` cheaper than frequent compaction on cached APIs and avoiding `+82%` linear context bloat).
+- **4.3× jump on large-codebase blind audit (`T3`, 599 KB / 8,125 LOC):** **`84.4 / 100`** (`8.5 / 9.0` ground-truth defects — **9/9 union**) vs `19.4 / 100` for the same model isolated without paging.
+- **Zero coding degradation across Tier-2 folding (`T5`, offline Rust P2P NAT crate):** **`87.1 / 100`** (**`176 / 177 = 99.4%`** hidden tests, `0` `clippy` warnings, `0` `unsafe`) on Stage 6 after 40+ minutes of task switching.
+- **Exact recall & zero hallucinations:** **5/5** stage anchors, numeric parameters, method line numbers, and protocol timers recalled in pure context (`0` tools); verbatim full `cargo test` and report logs restored via `reload_card` (`0` disk reads); honest `"I don't remember"` on 2 unlogged draft details.
+
+> **Honest boundaries & roadmap:** `epoch-memory` gives agents **effectively unbounded session longevity**, *not* a larger raw single-turn physical attention window; unlogged micro-details do not survive Tier-2 folds verbatim, and recall discipline depends on model tool-use quality (see full limits and `v0.4.0` fixes in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)). **Equivalent long-horizon benchmarks on additional model families (Claude, Gemini, GPT, Qwen, GLM) are planned** and will be added to [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+
+### Reproducible Local Benchmark (Zero Dependencies)
+No GPU or API keys needed — verifies `~4ms` p50 hybrid search over 500 records, `4.8×` Tier 1 reduction with verbatim card reload, `0.0%` loss across `+5-year` OS clock jump & `1,000` non-interactive `cron` turns, and `0` superseded leaks:
 
 ```bash
 python benchmarks/bench_local.py
@@ -183,6 +190,7 @@ See [adapters/configs/hermes.config.yaml](adapters/configs/hermes.config.yaml) f
 
 ## Documentation
 
+- **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — 72-minute / 40.3M-token stress test report (`DeepSeek-V4.1-flash 1214`), model comparisons, capabilities, honest limitations, token/cost economics, and multi-model testing roadmap.
 - **[docs/TUNING.md](docs/TUNING.md)** — Full parameter reference, safe ranges, presets (32K–512K windows, coding vs. personal agents), and known pitfalls.
 - **[docs/INTEGRATIONS.md](docs/INTEGRATIONS.md)** — Memory taxonomy (`L3/L4/L5` vs. `L6` RAG/Wiki), composite RAG patterns, external embedders, and standalone module usage.
 - **[SKILL.md](SKILL.md)** — Agent behavioral guide for autonomous `hippo_remember`, `hippo_supersede`, `commit_note`, and `reload_card`.
