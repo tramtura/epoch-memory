@@ -60,7 +60,7 @@
 
 | Параметр | По умолчанию | Безопасный диапазон | Назначение |
 |---|---|---|---|
-| `embed_url` | `""` (выкл.) | Любой OpenAI-совместимый `/v1/embeddings` или TEI `/embed` | Включает векторный сигнал поверх BM25 + Entity-PPR |
+| `embed_url` | `""` (выкл.) | Любой OpenAI-совместимый `/v1`, `/v1/embeddings` или TEI `/embed` | Включает векторный сигнал поверх BM25 + Entity-PPR (`.../v1` автоматически дополняется до `.../v1/embeddings`) |
 | `model` / `embed_model` | `""` | ID модели (например, `nomic-embed-text`, `text-embedding-3-small`) | Обязательно для OpenAI, Ollama и OpenRouter `/v1/embeddings` |
 | `api_key` / `embed_api_key` | `""` | Bearer-токен (или env `EPOCH_MEMORY_EMBED_API_KEY`) | Добавляет заголовок `Authorization: Bearer <key>` |
 | `live_timeout` | `2.5` сек | `1.0 – 5.0` сек | Таймаут при явных `hippo_remember` / `hippo_search` |
@@ -83,7 +83,7 @@
 - `EPOCH_MEMORY_READ_ONLY` — `1` для режима только чтения (`mcp_server.py`, `hooks_cli.py`, OpenCode).
 - `EPOCH_MEMORY_PYTHON` — путь к интерпретатору Python для плагина OpenCode (по умолчанию `python3`).
 
-Опции плагина OpenCode (`adapters/opencode/index.js`): `pythonBin`, `dataDir`, `embedUrl`, `readOnly`, `pruneMinChars` (`1200`), `protectedUserTurns` (`2`), `minReclaimTokens` (`20000`).
+Опции плагина OpenCode (`adapters/opencode/index.js`): `pythonBin`, `dataDir`, `embedUrl`, `embedModel`, `embedApiKey`, `guardUrl`, `guardModel`, `guardApiKey`, `defaultTrust`, `recallLog`, `readOnly`, `pruneMinChars` (`1200`), `protectedUserTurns` (`2`), `minReclaimTokens` (`20000`).
 
 > **Согласованность с Tier-2 компрессором харнеса:** если в харнесе подключён вспомогательный LLM-компрессор, держите `auxiliary.compression.context_length >= hard_ceiling_tokens` и проверяйте `EpochRefoldContextEngine.get_status()["effective_hard_ceiling"]` / `config_warnings`, чтобы потолок не поджимался молча вниз.
 

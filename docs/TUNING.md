@@ -60,7 +60,7 @@ Pass via `ResilientEmbedder(...)` directly or through `MemorySession(..., embed_
 
 | Parameter | Default | Safe Range | Purpose |
 |---|---|---|---|
-| `embed_url` | `""` (disabled) | Any OpenAI-compatible `/v1/embeddings` or TEI `/embed` URL | Enables dense cosine signal alongside BM25 + Entity-PPR |
+| `embed_url` | `""` (disabled) | Any OpenAI-compatible `/v1` or `/v1/embeddings` or TEI `/embed` URL | Enables dense cosine signal alongside BM25 + Entity-PPR (`.../v1` auto-expands to `.../v1/embeddings`) |
 | `model` / `embed_model` | `""` | Provider model ID (e.g., `nomic-embed-text`, `text-embedding-3-small`) | Required by OpenAI, Ollama, and OpenRouter `/v1/embeddings` endpoints |
 | `api_key` / `embed_api_key` | `""` | Provider Bearer token (or env `EPOCH_MEMORY_EMBED_API_KEY`) | Sends `Authorization: Bearer <key>` header when non-empty |
 | `live_timeout` | `2.5` sec | `1.0 – 5.0` sec | Timeout for `hippo_remember` / `hippo_search` embedding calls |
@@ -83,7 +83,7 @@ Pass via `ResilientEmbedder(...)` directly or through `MemorySession(..., embed_
 - `EPOCH_MEMORY_READ_ONLY` — set to `1` to disable writes (`mcp_server.py`, `hooks_cli.py`, OpenCode).
 - `EPOCH_MEMORY_PYTHON` — Python executable path for the OpenCode plugin (default: `python3`).
 
-OpenCode plugin options (`adapters/opencode/index.js`): `pythonBin`, `dataDir`, `embedUrl`, `readOnly`, `pruneMinChars` (`1200`), `protectedUserTurns` (`2`), `minReclaimTokens` (`20000`).
+OpenCode plugin options (`adapters/opencode/index.js`): `pythonBin`, `dataDir`, `embedUrl`, `embedModel`, `embedApiKey`, `guardUrl`, `guardModel`, `guardApiKey`, `defaultTrust`, `recallLog`, `readOnly`, `pruneMinChars` (`1200`), `protectedUserTurns` (`2`), `minReclaimTokens` (`20000`).
 
 > **Note on harness Tier-2 compressor alignment:** If your harness runs an auxiliary LLM compressor alongside `Epoch-ReFold`, keep `auxiliary.compression.context_length >= hard_ceiling_tokens` (and verify `EpochRefoldContextEngine.get_status()["effective_hard_ceiling"]` / `config_warnings`), so the ceiling is not silently clamped downward.
 

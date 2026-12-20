@@ -6,7 +6,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(stdlib%20only)-brightgreen.svg)](pyproject.toml)
 
-> [English documentation (README.md)](README.md) · [Бенчмарки и ограничения (docs/BENCHMARKS.ru.md)](docs/BENCHMARKS.ru.md) · [Настройка и подводные камни (docs/TUNING.ru.md)](docs/TUNING.ru.md) · [Интеграция с RAG и памятью (docs/INTEGRATIONS.ru.md)](docs/INTEGRATIONS.ru.md)
+> [English documentation (README.md)](README.md) · [История изменений (CHANGELOG.md)](CHANGELOG.md) · [Бенчмарки и ограничения (docs/BENCHMARKS.ru.md)](docs/BENCHMARKS.ru.md) · [Настройка и подводные камни (docs/TUNING.ru.md)](docs/TUNING.ru.md) · [Интеграция с RAG и памятью (docs/INTEGRATIONS.ru.md)](docs/INTEGRATIONS.ru.md)
 
 ---
 
@@ -48,7 +48,7 @@ flowchart LR
     U --> T1[Tier 1: Выгрузка мёртвых логов<br/>Старые tool/RAG-выводы -> карточки C-NNN]
     T1 --> LLM[Рассуждения LLM и прямые инструменты]
     P --> LLM
-    LLM -->|hippo_remember / search / supersede| L4[(HippoGraph L4 SQLite<br/>BM25 + Entity-PPR + опц. векторы)]
+    LLM -->|hippo_remember / search / read / supersede| L4[(HippoGraph L4 SQLite<br/>BM25 + Entity-PPR + опц. векторы)]
     LLM -->|commit_note / reload_card| L5[Доска фактов L5 и карточки C-NNN]
     LLM -.->|Опциональный архив L6| L6[(Существующий RAG / Wiki / Vector DB)]
     T1 -->|Только при реальном давлении 180K+| T2[Tier 2: Мост Epoch-ReFold<br/>Сохраняет >= 3 ходов + Нить диалога]
@@ -60,7 +60,7 @@ flowchart LR
 
 ### Ключевые механизмы
 
-1. **`HippoGraph L4` — битемпоральная ассоциативная память с событийным забыванием и 3-слойным `MemoryGuard` (`v0.4.0`):**
+1. **`HippoGraph L4` — битемпоральная ассоциативная память с событийным забыванием и 3-слойным `MemoryGuard` (`v0.4.1`):**
    - **Гибридный поиск + Адаптивное Платное Воспоминание:** SQLite `FTS5/BM25` + `Entity-PPR` + опциональные эмбеддинги (`ResilientEmbedder`, 100% офлайн при `embed_url=""`). Короткие записи (`<= 280` симв.) отдаются целиком; длинные — компактным скелетом (`<= 200` симв., `truncated=true`) с пакетным **`hippo_read(rec_ids)`** (1..10 полных текстов) и фильтром **`session_only=true`**.
    - **3-слойный `MemoryGuard`:** Слой 1 (офлайн NFKC + удаление невидимых символов + детектор секретов/энтропии Шеннона + маркеры RU/EN инъекций) выполняется **строго до** эмбеддера и записи на диск; опциональный Слой 2 (изолированный LLM-классификатор через `guard_fn` или HTTP `/chat/completions`, fail-safe в `PROVISIONAL`); Слой 3 — компактный журнал метаданных `quarantine` (без сырого текста секретов), уровень доверия `trust='confirmed'|'provisional'` («правило 2 сессий», неподтверждённая запись не вытесняет подтверждённую) и read-side фильтр `is_clean_output()` на Push/Prefetch.
    - **Битемпоральное вытеснение (`superseded_by`):** запись в существующий `slot_id` (или `hippo_supersede`) переводит старую версию в `superseded` / `refuted` — история сохраняется для аудита, но полностью исключается из обычного поиска.
@@ -68,8 +68,8 @@ flowchart LR
    - **Start-of-Session Push:** один раз на старте новой сессии замораживает до 5 живых подтверждённых и чистых решений в системный промпт (безопасно для KV-кэша).
 
 2. **`Epoch-ReFold L3/L5` — двухуровневое потребностное вытеснение контекста:**
-   - **Tier 1 (`prune_tool_results_only`):** выгружает **только** тяжёлые «мёртвые» `role="tool"` прошлых завершённых ходов в перезагружаемые карточки `C-001`, `C-002`, ... (`reload_card()`). Активный ход и реплики `user`/`assistant` не трогает.
-   - **Tier 2 (`compress`):** срабатывает только при реальном давлении (`HWM=180K / hard=260K`, автоподжатие до `55% / 72%` от `context_length`), железно сохраняет активный ход + минимум `3` последних `user`-хода, строит `PREVIOUS DIALOGUE THREAD` внутри `[EPOCH BRIDGE]` и автоматически переносит `CONFIRMED`/`REFUTED` слоты доски L5 в `HippoGraph L4`.
+   - **Tier 1 (`prune_tool_results_only`):** выгружает **только** тяжёлые «мёртвые» выводы инструментов (нативно поддерживает OpenAI `role="tool"` и Anthropic `tool_result`) прошлых завершённых ходов в перезагружаемые карточки `C-001`, `C-002`, ... (`reload_card()`). Выводы с секретами заменяются заглушкой `C-REDACTED` и не сохраняются на диск; повторная выгрузка ответа `reload_card` переиспользует исходную `C-NNN` без дублей-матрёшек, а чтение карточки не переписывает весь JSON-архив. Активный ход и реплики `user`/`assistant` не трогает.
+   - **Tier 2 (`compress`):** срабатывает только при реальном давлении (`HWM=180K / hard=260K`, автоподжатие до `55% / 72%` от `context_length`), железно сохраняет активный ход + минимум `3` последних `user`-хода, предотвращает двойное сжатие «впритык» (пропорциональное масштабирование + порог `90%` + флаг `last_compress_tier`), строит `PREVIOUS DIALOGUE THREAD` внутри `[EPOCH BRIDGE]` и автоматически переносит `CONFIRMED`/`REFUTED` слоты доски L5 в `HippoGraph L4`.
 
 ---
 
@@ -118,7 +118,7 @@ flowchart LR
 > **Честные границы и планы:** `epoch-memory` делает практически бесконечной **длительность сессии**, но *не* расширяет физическое окно внимания за один ход; незафиксированные черновые мелочи не переживают Tier-2 дословно, а качество recall зависит от дисциплины модели в работе с инструментами (подробный список ограничений и фиксов `v0.4.0` — в [docs/BENCHMARKS.ru.md](docs/BENCHMARKS.ru.md)). **В планах — аналогичные тесты на семействах Claude, Gemini, GPT и Qwen** с публикацией в [docs/BENCHMARKS.ru.md](docs/BENCHMARKS.ru.md).
 
 ### Воспроизводимый локальный бенчмарк (без зависимостей)
-Не требует GPU и API-ключей — проверяет `~4 мс` p50 гибридного поиска по 500 записям, `4,8×` сжатие Tier 1 с дословным `reload_card`, `0,0%` потерь при сдвиге часов на `+5 лет` и `1 000` фоновых `cron`-вызовах, а также `0` утечек `superseded`:
+Не требует GPU и API-ключей — проверяет `~7 мс` p50 гибридного поиска по 500 записям (с активным 3-слойным `MemoryGuard`), `4,75×` сжатие Tier 1 с дословным `reload_card`, `0,0%` потерь при сдвиге часов на `+5 лет` и `1 000` фоновых `cron`-вызовах, а также `0` утечек `superseded`:
 
 ```bash
 python benchmarks/bench_local.py
@@ -139,7 +139,7 @@ pip install -e .
 
 ### 1. Любой открытый Python-харнес (OpenAI / SGLang / vLLM / LangGraph / Anthropic Tools)
 
-> Примечание: `prepare_messages()` ожидает OpenAI-формат сообщений (`role="tool"`). Схемы инструментов для Anthropic доступны через `mem.anthropic_tools()` — для `Epoch-ReFold` конвертируйте `tool_result` или используйте `HippoGraphStore` напрямую.
+> Примечание: `prepare_messages()` нативно поддерживает оба формата сообщений — OpenAI `role="tool"` и Anthropic `tool_use` / `tool_result` (а схемы инструментов экспортируются для обоих через `mem.openai_tools()` и `mem.anthropic_tools()`).
 
 См. готовый пример [adapters/python_openai_example.py](adapters/python_openai_example.py):
 
@@ -201,7 +201,8 @@ epoch-memory-hook status --data-dir ~/.epoch-memory/default
 - **[docs/BENCHMARKS.ru.md](docs/BENCHMARKS.ru.md)** — отчёт 72-минутного стресс-теста на 40,3M токенов (`DeepSeek-V4.1-flash 1214`), сравнение моделей, возможности, честные ограничения, экономика токенов и план тестов на других моделях.
 - **[docs/TUNING.ru.md](docs/TUNING.ru.md)** — справочник всех параметров, безопасные диапазоны, готовые профили (окна 32K–512K, кодинг-агент, личный ассистент) и разбор подводных камней.
 - **[docs/INTEGRATIONS.ru.md](docs/INTEGRATIONS.ru.md)** — карта видов памяти (`L3/L4/L5` vs `L6` RAG/Wiki), паттерны стыковки с RAG, внешние эмбеддеры и автономное использование модулей.
-- **[SKILL.md](SKILL.md)** — инструкция для модели по дисциплине `hippo_remember`, `hippo_supersede`, `commit_note` и `reload_card`.
+- **[CHANGELOG.md](CHANGELOG.md)** — история релизов (`v0.4.1`, `v0.4.0`, `v0.3.2`, `v0.3.1`) и список исправлений.
+- **[SKILL.md](SKILL.md)** — инструкция для модели по дисциплине `hippo_search`, `hippo_read`, `hippo_remember`, `hippo_supersede`, `commit_note` и `reload_card`.
 
 ## Тестирование
 

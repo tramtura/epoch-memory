@@ -6,7 +6,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](pyproject.toml)
 [![Zero Dependencies](https://img.shields.io/badge/dependencies-zero%20(stdlib%20only)-brightgreen.svg)](pyproject.toml)
 
-> [Русская версия документации (README.ru.md)](README.ru.md) · [Benchmarks & Limits (docs/BENCHMARKS.md)](docs/BENCHMARKS.md) · [Tuning & Pitfalls (docs/TUNING.md)](docs/TUNING.md) · [RAG & Memory Integrations (docs/INTEGRATIONS.md)](docs/INTEGRATIONS.md)
+> [Русская версия документации (README.ru.md)](README.ru.md) · [Changelog (CHANGELOG.md)](CHANGELOG.md) · [Benchmarks & Limits (docs/BENCHMARKS.md)](docs/BENCHMARKS.md) · [Tuning & Pitfalls (docs/TUNING.md)](docs/TUNING.md) · [RAG & Memory Integrations (docs/INTEGRATIONS.md)](docs/INTEGRATIONS.md)
 
 ---
 
@@ -48,7 +48,7 @@ flowchart LR
     U --> T1[Tier 1: Dead-Tool Pruning<br/>Past heavy tool/RAG logs -> C-NNN cards]
     T1 --> LLM[LLM Reasoning & Direct Tools]
     P --> LLM
-    LLM -->|hippo_remember / search / supersede| L4[(HippoGraph L4 SQLite<br/>BM25 + Entity-PPR + Optional Dense)]
+    LLM -->|hippo_remember / search / read / supersede| L4[(HippoGraph L4 SQLite<br/>BM25 + Entity-PPR + Optional Dense)]
     LLM -->|commit_note / reload_card| L5[L5 Fact Board & C-NNN Cards]
     LLM -.->|Optional L6 archive lookup| L6[(Existing RAG / Wiki / Vector DB)]
     T1 -->|Only at dynamic HWM 180K+| T2[Tier 2: Epoch-ReFold Bridge<br/>Preserves >= 3 user turns + Dialogue Ledger]
@@ -60,7 +60,7 @@ flowchart LR
 
 ### Key Mechanisms
 
-1. **`HippoGraph L4` — Bitemporal Associative Memory with Event-Driven Forgetting & 3-Layer `MemoryGuard` (`v0.4.0`):**
+1. **`HippoGraph L4` — Bitemporal Associative Memory with Event-Driven Forgetting & 3-Layer `MemoryGuard` (`v0.4.1`):**
    - **Hybrid Recall + Adaptive Paid Recall:** SQLite `FTS5/BM25` + Entity Personalized PageRank (`Entity-PPR`) + optional OpenAI-compatible dense vectors (`ResilientEmbedder`, 100% offline when `embed_url=""`). Short hits (`<= 280` chars) return verbatim; long hits return compact skeletons (`<= 200` chars, `truncated=true`) paired with batch **`hippo_read(rec_ids)`** (1..10 full records) and **`session_only=true`** filtering.
    - **3-Layer `MemoryGuard`:** Layer 1 offline NFKC/invisible-char normalization + secret/Shannon-entropy + RU/EN prompt-injection scanner runs **strictly before** external embeddings and disk writes; optional Layer 2 isolated LLM classifier (`guard_fn` or HTTP OpenAI endpoint, fail-safe to `PROVISIONAL`); Layer 3 metadata-only `quarantine` log, `trust='confirmed'|'provisional'` (two-session rule; `provisional` never overwrites an active `confirmed` slot), and read-side `is_clean_output()` filtering on Push/Prefetch.
    - **Bitemporal `superseded_by`:** updating a `slot_id` (or calling `hippo_supersede`) marks the old record `superseded` / `refuted` — auditable forever, never leaked into active recall.
@@ -68,8 +68,8 @@ flowchart LR
    - **Start-of-Session Push:** freezes top active confirmed clean decisions into the system prompt once at session start (byte-stable for KV-cache).
 
 2. **`Epoch-ReFold L3/L5` — Two-Tier Demand-Driven Context Paging:**
-   - **Tier 1 (`prune_tool_results_only`):** evicts ONLY heavy dead `role="tool"` outputs from completed past turns into verbatim reloadable cards (`C-001`, `C-002`, ...) via `reload_card()`. Never touches active/recent turns or `user`/`assistant` text.
-   - **Tier 2 (`compress`):** triggers only under real context pressure (`HWM=180K / hard=260K`, auto-capped to `55% / 72%` of `context_length`), keeps the active turn + `>= 3` recent user turns verbatim, maintains a chronological Dialogue Thread Ledger inside `[EPOCH BRIDGE]`, and auto-syncs `CONFIRMED` / `REFUTED` L5 board slots to `HippoGraph L4`.
+   - **Tier 1 (`prune_tool_results_only`):** evicts ONLY heavy dead tool outputs (native OpenAI `role="tool"` and Anthropic `tool_result` blocks) from completed past turns into verbatim reloadable cards (`C-001`, `C-002`, ...) via `reload_card()`. Secret-bearing tool outputs are replaced with `C-REDACTED` stubs and never persisted to L3 disk cards; re-evicting a `reload_card` response reuses the original `C-NNN` card without creating duplicate wrappers, and reading cards never rewrites the full JSON archive. Never touches active/recent turns or `user`/`assistant` text.
+   - **Tier 2 (`compress`):** triggers only under real context pressure (`HWM=180K / hard=260K`, auto-capped to `55% / 72%` of `context_length`), keeps the active turn + `>= 3` recent user turns verbatim, avoids back-to-back near-ceiling double compressions (proportional token scaling + `90%` guard + `last_compress_tier` telemetry), maintains a chronological Dialogue Thread Ledger inside `[EPOCH BRIDGE]`, and auto-syncs `CONFIRMED` / `REFUTED` L5 board slots to `HippoGraph L4`.
 
 ---
 
@@ -118,7 +118,7 @@ In the same 8-stage continuous session (`58 min`, `160` calls, `29.7M` `prompt_t
 > **Honest boundaries & roadmap:** `epoch-memory` gives agents **effectively unbounded session longevity**, *not* a larger raw single-turn physical attention window; unlogged micro-details do not survive Tier-2 folds verbatim, and recall discipline depends on model tool-use quality (see full limits and `v0.4.0` fixes in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)). **Additional model families (Claude, Gemini, GPT, Qwen) are planned** and will be added to [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 ### Reproducible Local Benchmark (Zero Dependencies)
-No GPU or API keys needed — verifies `~4ms` p50 hybrid search over 500 records, `4.8×` Tier 1 reduction with verbatim card reload, `0.0%` loss across `+5-year` OS clock jump & `1,000` non-interactive `cron` turns, and `0` superseded leaks:
+No GPU or API keys needed — verifies `~7ms` p50 hybrid search over 500 records (with 3-layer `MemoryGuard` active), `4.75×` Tier 1 reduction with verbatim card reload, `0.0%` loss across `+5-year` OS clock jump & `1,000` non-interactive `cron` turns, and `0` superseded leaks:
 
 ```bash
 python benchmarks/bench_local.py
@@ -139,7 +139,7 @@ pip install -e .
 
 ### 1. Any Open Python Harness (OpenAI / SGLang / vLLM / LangGraph / Anthropic Tools)
 
-> Note: `prepare_messages()` expects OpenAI-style chat messages (`role="tool"` for tool results). Anthropic tool schemas are exported via `mem.anthropic_tools()` — convert Anthropic `tool_result` blocks to/from OpenAI-style messages if using `Epoch-ReFold`, or use `HippoGraphStore` directly.
+> Note: `prepare_messages()` natively supports both OpenAI-style `role="tool"` messages and Anthropic `tool_use` / `tool_result` blocks (and exports tool schemas for both via `mem.openai_tools()` and `mem.anthropic_tools()`).
 
 See the runnable reference in [adapters/python_openai_example.py](adapters/python_openai_example.py):
 
@@ -201,7 +201,8 @@ See [adapters/configs/hermes.config.yaml](adapters/configs/hermes.config.yaml) f
 - **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — 72-minute / 40.3M-token stress test report (`DeepSeek-V4.1-flash 1214`), model comparisons, capabilities, honest limitations, token/cost economics, and multi-model testing roadmap.
 - **[docs/TUNING.md](docs/TUNING.md)** — Full parameter reference, safe ranges, presets (32K–512K windows, coding vs. personal agents), and known pitfalls.
 - **[docs/INTEGRATIONS.md](docs/INTEGRATIONS.md)** — Memory taxonomy (`L3/L4/L5` vs. `L6` RAG/Wiki), composite RAG patterns, external embedders, and standalone module usage.
-- **[SKILL.md](SKILL.md)** — Agent behavioral guide for autonomous `hippo_remember`, `hippo_supersede`, `commit_note`, and `reload_card`.
+- **[CHANGELOG.md](CHANGELOG.md)** — Release history (`v0.4.1`, `v0.4.0`, `v0.3.2`, `v0.3.1`) and bug-fix summary.
+- **[SKILL.md](SKILL.md)** — Agent behavioral guide for autonomous `hippo_search`, `hippo_read`, `hippo_remember`, `hippo_supersede`, `commit_note`, and `reload_card`.
 
 ## Testing
 
