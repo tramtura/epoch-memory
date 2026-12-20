@@ -933,6 +933,9 @@ class EpochRefoldContextEngine(ContextEngine):
                 pruned_count += 1
                 if find_secret_full(text, entropy=False) is not None:
                     return _redacted_secret_stub(title, len(text))
+                orig = self._reloaded_card(text, title)
+                if orig is not None:
+                    return _card_stub(orig, len(orig.content))
                 card = self._card_for(text, title, known, keep_digests=keep_digests, keep_ids=keep_ids, digest=digest)
                 return _card_stub(card, len(text))
 
@@ -980,6 +983,22 @@ class EpochRefoldContextEngine(ContextEngine):
     def _tool_titles(messages: List[Dict[str, Any]]) -> Dict[str, str]:
         return {tc.get("id", ""): _call_label(tc) for m in messages if _has_tool_calls(m)
                 for tc in _iter_tool_calls(m)}
+
+    def _reloaded_card(self, text: str, tool_name: str) -> Optional[EvictedCard]:
+        """Reuse the original card when evicting a ``reload_card`` JSON envelope (prevents duplicate wrapper cards)."""
+        if tool_name != "reload_card" and not tool_name.startswith("reload_card("):
+            return None
+        try:
+            obj = json.loads(text)
+        except (ValueError, TypeError):
+            return None
+        if not isinstance(obj, dict):
+            return None
+        cid = str(obj.get("card_id") or "").strip().upper()
+        card = self.cards.get(cid)
+        if card is not None and isinstance(obj.get("content"), str) and obj["content"] == card.content:
+            return card
+        return None
 
     def _card_for(self, text: str, title: str, known: Dict[str, EvictedCard],
                   *, keep_digests: Optional[set] = None, keep_ids: Optional[set] = None,
@@ -1108,17 +1127,16 @@ class EpochRefoldContextEngine(ContextEngine):
             if not (force or self._explicit_fold_pending) and self._pressure_relieved(freed, remaining):
                 return self._finish_tier1(working)  # Tier 1 was enough: not a single dialogue message is folded
 
-        est_working = (
-            max(0, tokens - freed)
-            if (tokens is not None and pruned_n)
-            else (tokens if tokens is not None else _estimate_tokens(working))
+        est_working = max(
+            _estimate_tokens(working),
+            max(0, tokens - freed) if (tokens is not None and pruned_n) else (tokens or 0),
         )
         system, head, middle, tail = self._split(working)
         head, middle, tail, mode = self._plan_layout(system, head, middle, tail)
         post_fold = max(0, est_working - _estimate_tokens(middle))
         need_emergency = (
             (not middle and (force or self._explicit_fold_pending or est_working >= self._effective_hard_ceiling))
-            or (bool(middle) and post_fold >= self._effective_hard_ceiling)
+            or (bool(middle) and post_fold >= int(self._effective_hard_ceiling * 0.90))
         )
         if need_emergency and (force or self._emergency_tool_prune_ready(working, est_working)):
             working, extra_n = self.prune_tool_results_only(
@@ -1253,7 +1271,11 @@ class EpochRefoldContextEngine(ContextEngine):
                         t_title = names.get(str(b.get("tool_use_id", "")), "tool")
                         if sub_non:
                             _evict_multimodal(sub_non, sub_txt, t_title)
-                        elif self._prunable(sub_txt) and find_secret_full(sub_txt, entropy=False) is None:
+                        elif (
+                            self._prunable(sub_txt)
+                            and find_secret_full(sub_txt, entropy=False) is None
+                            and self._reloaded_card(sub_txt, t_title) is None
+                        ):
                             self._card_for(sub_txt, t_title, known, keep_ids=keep_ids)
                     else:
                         other_blocks.append(b)
@@ -1274,8 +1296,9 @@ class EpochRefoldContextEngine(ContextEngine):
                 continue
             if role != "tool" or not self._prunable(text):
                 continue
-            if find_secret_full(text, entropy=False) is None:
-                self._card_for(text, names.get(m.get("tool_call_id", ""), m.get("name") or "tool"), known, keep_ids=keep_ids)
+            t_title = names.get(m.get("tool_call_id", ""), m.get("name") or "tool")
+            if find_secret_full(text, entropy=False) is None and self._reloaded_card(text, t_title) is None:
+                self._card_for(text, t_title, known, keep_ids=keep_ids)
 
     # -- dialogue thread ---------------------------------------------------------------
 
@@ -2107,8 +2130,6 @@ class EpochRefoldContextEngine(ContextEngine):
                 }
             card.reload_count += 1
             self.reloads += 1
-            if not self.read_only:
-                self._save_state()
             out: Dict[str, Any] = {"card_id": card.card_id, "title": _safe_stub_title(card.title), "content": card.content}
             if find_injection(card.content[:MAX_SCAN_CHARS], scope="env") is not None:
                 out["guard_warning"] = True

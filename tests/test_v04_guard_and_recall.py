@@ -3509,6 +3509,73 @@ def test_senior_round29_regressions(tmp_path, monkeypatch):
     assert find_secret_full("https://api.telegram.org/bot123456789:AAH1234567890abcdefghijklmnopqrstu-/getMe", entropy=False) == "telegram_bot_token"
 
 
+def test_v041_legoland_audit_fixes(tmp_path):
+    """Regressions for v0.4.1 (4-model Legoland/Astra audit consensus fixes in epoch_refold)."""
+    # 1 & 2. Re-evicting reload_card does NOT create duplicate wrapper cards AND reload_card does NOT rewrite JSON on read
+    e = EpochRefoldCore(card_min_chars=100, proactive_prune_min_reclaim_tokens=10, protect_first_n=0, protect_last_n=1)
+    e.on_session_start("s-v041", data_home=str(tmp_path / "v041"))
+    raw_body = "Legoland park report data " * 30
+    msgs1 = [
+        {"role": "user", "content": "Fetch park 1"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "t1", "type": "function", "function": {"name": "web_extract", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "t1", "name": "web_extract", "content": raw_body},
+        {"role": "assistant", "content": "Fetched."},
+        {"role": "user", "content": "Turn 2"}, {"role": "assistant", "content": "Ok 2"},
+        {"role": "user", "content": "Turn 3"},
+    ]
+    pruned1, n1 = e.prune_tool_results_only(msgs1, current_tokens=200_000, force=True)
+    assert n1 == 1 and list(e.cards) == ["C-001"] and e._next_card_num == 2
+
+    # Reading C-001 via reload_card must NOT rewrite the state JSON file on disk
+    save_calls = []
+    orig_save = e._save_state
+    e._save_state = lambda: (save_calls.append(1) or orig_save())
+    reloaded_json = e.handle_tool_call("reload_card", {"card_id": "C-001"})
+    assert save_calls == []
+    assert e.reloads == 1 and e.cards["C-001"].reload_count == 1
+    e._save_state = orig_save
+
+    # Evicting the reload_card tool output (both OpenAI tool & Anthropic tool_result) reuses C-001 without creating C-002
+    msgs2 = [
+        {"role": "user", "content": "Reload park 1"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "r1", "type": "function", "function": {"name": "reload_card", "arguments": '{"card_id":"C-001"}'}}]},
+        {"role": "tool", "tool_call_id": "r1", "name": "reload_card", "content": reloaded_json},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "r2", "name": "reload_card", "input": {"card_id": "C-001"}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "r2", "content": reloaded_json}]},
+        {"role": "assistant", "content": "Done."},
+        {"role": "user", "content": "Turn 2"}, {"role": "assistant", "content": "Ok 2"},
+        {"role": "user", "content": "Turn 3"},
+    ]
+    pruned2, n2 = e.prune_tool_results_only(msgs2, current_tokens=200_000, force=True)
+    assert n2 == 2
+    assert list(e.cards) == ["C-001"] and e._next_card_num == 2
+    assert "C-001" in pruned2[2]["content"] and "C-001" in pruned2[4]["content"][0]["content"]
+    # Tier-2 _evict_to_cards also skips duplicating a reload_card envelope
+    e._evict_to_cards(msgs2[:5])
+    assert list(e.cards) == ["C-001"] and e._next_card_num == 2
+
+    # 3. _compress() triggers emergency current-turn prune in a single pass when post_fold >= 90% of hard ceiling
+    e3 = EpochRefoldCore(
+        context_length=10_000, high_water_tokens=5_000, hard_ceiling_tokens=7_200,
+        card_min_chars=100, proactive_prune_min_reclaim_tokens=10, protect_first_n=0, protect_last_n=1,
+    )
+    e3.on_session_start("s-v041-c", data_home=str(tmp_path / "v041_c"))
+    heavy_current = "Large current-turn research payload " * 600  # ~21600 chars -> ~7200 tokens (>90% of 7200 hard)
+    msgs3 = [
+        {"role": "user", "content": "Old turn 1"}, {"role": "assistant", "content": "Reply 1"},
+        {"role": "user", "content": "Turn 2"}, {"role": "assistant", "content": "Reply 2"},
+        {"role": "user", "content": "Turn 3"}, {"role": "assistant", "content": "Reply 3"},
+        {"role": "user", "content": "Current assembly turn"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "cur1", "type": "function", "function": {"name": "web_extract", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "cur1", "name": "web_extract", "content": heavy_current},
+    ]
+    # Even if stale last_prompt_tokens was much smaller (3000), _compress uses max(_estimate_tokens(working), tokens)
+    out3 = e3.compress(msgs3, current_tokens=3_000)
+    assert e3.last_emergency_pruned == 1
+    assert any("[Evicted to card C-" in str(m.get("content")) for m in out3)
+
+
+
 
 
 
