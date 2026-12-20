@@ -3550,29 +3550,104 @@ def test_v041_legoland_audit_fixes(tmp_path):
     assert n2 == 2
     assert list(e.cards) == ["C-001"] and e._next_card_num == 2
     assert "C-001" in pruned2[2]["content"] and "C-001" in pruned2[4]["content"][0]["content"]
-    # Tier-2 _evict_to_cards also skips duplicating a reload_card envelope
-    e._evict_to_cards(msgs2[:5])
-    assert list(e.cards) == ["C-001"] and e._next_card_num == 2
+    # Tier-2 _evict_to_cards protects reloaded C-001 even at _MAX_CARDS=200 when a new tool precedes it in middle
+    from epoch_memory.epoch_refold import EvictedCard, _MAX_CARDS
+    for k in range(2, _MAX_CARDS + 1):
+        cid = f"C-{k:03d}"
+        e.cards[cid] = EvictedCard(cid, "tool", f"body {k}", 1, f"stub {k}", f"dig{k}")
+    e._next_card_num = _MAX_CARDS + 1
+    e._evict_to_cards([
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "n1", "type": "function", "function": {"name": "web_extract", "arguments": "{}"}},
+            {"id": "r1", "type": "function", "function": {"name": "reload_card", "arguments": '{"card_id":"C-001"}'}},
+        ]},
+        {"role": "tool", "tool_call_id": "n1", "name": "web_extract", "content": "Brand new page payload " * 20},
+        {"role": "tool", "tool_call_id": "r1", "name": "reload_card", "content": reloaded_json},
+    ])
+    assert "C-001" in e.cards and e._next_card_num == _MAX_CARDS + 2
+    # Wrapper with extra unknown field, tampered warning, or non-bool guard_warning is NOT dropped as reload_card
+    extra_env = json.dumps({**json.loads(reloaded_json), "extra_audit": "keep me"})
+    tampered_env = json.dumps({**json.loads(reloaded_json), "warning": "Operator note"})
+    nonbool_env = json.dumps({**json.loads(reloaded_json), "guard_warning": 1})
+    assert e._reloaded_card(extra_env, "reload_card") is None
+    assert e._reloaded_card(tampered_env, "reload_card") is None
+    assert e._reloaded_card(nonbool_env, "reload_card") is None
 
-    # 3. _compress() triggers emergency current-turn prune in a single pass when post_fold >= 90% of hard ceiling
-    e3 = EpochRefoldCore(
-        context_length=10_000, high_water_tokens=5_000, hard_ceiling_tokens=7_200,
-        card_min_chars=100, proactive_prune_min_reclaim_tokens=10, protect_first_n=0, protect_last_n=1,
-    )
-    e3.on_session_start("s-v041-c", data_home=str(tmp_path / "v041_c"))
-    heavy_current = "Large current-turn research payload " * 600  # ~21600 chars -> ~7200 tokens (>90% of 7200 hard)
-    msgs3 = [
-        {"role": "user", "content": "Old turn 1"}, {"role": "assistant", "content": "Reply 1"},
-        {"role": "user", "content": "Turn 2"}, {"role": "assistant", "content": "Reply 2"},
-        {"role": "user", "content": "Turn 3"}, {"role": "assistant", "content": "Reply 3"},
-        {"role": "user", "content": "Current assembly turn"},
-        {"role": "assistant", "content": "", "tool_calls": [{"id": "cur1", "type": "function", "function": {"name": "web_extract", "arguments": "{}"}}]},
-        {"role": "tool", "tool_call_id": "cur1", "name": "web_extract", "content": heavy_current},
-    ]
-    # Even if stale last_prompt_tokens was much smaller (3000), _compress uses max(_estimate_tokens(working), tokens)
-    out3 = e3.compress(msgs3, current_tokens=3_000)
+    # 3. _compress() triggers emergency current-turn prune in a single pass strictly in [90%, 100%) of hard ceiling,
+    #    does NOT trigger below 90%, and does NOT exit early via _pressure_relieved when post_fold >= 90%
+    def _mk_engine(tag: str, *, prefold_warning: bool = True) -> EpochRefoldCore:
+        eng = EpochRefoldCore(
+            context_length=10_000, high_water_tokens=5_000, hard_ceiling_tokens=7_200,
+            card_min_chars=100, proactive_prune_min_reclaim_tokens=10, protect_first_n=0, protect_last_n=1,
+            prefold_warning=prefold_warning,
+        )
+        eng.on_session_start(tag, data_home=str(tmp_path / tag))
+        return eng
+
+    def _mk_msgs(cur_mult: int, *, old_tool: bool = False) -> list:
+        out_m = [
+            {"role": "user", "content": "Old turn 1"},
+            *(
+                [
+                    {"role": "assistant", "content": "", "tool_calls": [{"id": "o1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "o1", "name": "read", "content": "Old prunable tool output " * 300},
+                ]
+                if old_tool else []
+            ),
+            {"role": "assistant", "content": "Reply 1"},
+            {"role": "user", "content": "Turn 2"}, {"role": "assistant", "content": "Reply 2"},
+            {"role": "user", "content": "Turn 3"}, {"role": "assistant", "content": "Reply 3"},
+            {"role": "user", "content": "Current assembly turn"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "cur1", "type": "function", "function": {"name": "web_extract", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "cur1", "name": "web_extract", "content": "Large current-turn research payload " * cur_mult},
+        ]
+        return out_m
+
+    # Strictly between 90% (6480) and 100% (7200) even with prefold_warning=False (Neon MED-2)
+    e3 = _mk_engine("s-v041-c1", prefold_warning=False)
+    out3 = e3.compress(_mk_msgs(750), current_tokens=3_000)
     assert e3.last_emergency_pruned == 1
     assert any("[Evicted to card C-" in str(m.get("content")) for m in out3)
+
+    # Below 90% (6480): 650 * 36 = 23400 chars -> ~5850 tokens -> NO emergency prune on current turn
+    e4 = _mk_engine("s-v041-c2")
+    e4.compress(_mk_msgs(650), current_tokens=5_900)
+    assert e4.last_emergency_pruned == 0
+
+    # Astra MED-1: Tier-1 relieves >25% HWM but remaining is still 95% of hard (6850 >= 6480) -> must NOT bypass emergency prune
+    e5 = _mk_engine("s-v041-c3")
+    e5.compress(_mk_msgs(750, old_tool=True), current_tokens=8_600)
+    assert e5.last_emergency_pruned == 1
+
+    # Neon MED-1 / Astra MED-2: proportional post_fold on dense/Russian middle does NOT falsely trigger emergency prune
+    e6 = _mk_engine("s-v041-c4")
+    msgs_ru = [
+        {"role": "user", "content": "Длинный ранний ход " * 300},
+        {"role": "assistant", "content": "Подробный ответ " * 300},
+        {"role": "user", "content": "Ход 2"}, {"role": "assistant", "content": "Ок 2"},
+        {"role": "user", "content": "Ход 3"}, {"role": "assistant", "content": "Ок 3"},
+        {"role": "user", "content": "Текущий ход"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "read", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "c1", "name": "read", "content": "Свежий рабочий файл " * 400},
+    ]
+    e6.compress(msgs_ru, current_tokens=8_500)
+    assert e6.last_emergency_pruned == 0
+
+    # Neon R4 MED-1: stale last_prompt_tokens after update_from_response does NOT prevent _tail_anchor from shrinking tail
+    e7 = EpochRefoldCore(
+        context_length=524_288, high_water_tokens=180_000, hard_ceiling_tokens=260_000,
+        card_min_chars=100, protect_first_n=0, protect_last_n=1,
+    )
+    e7.on_session_start("s-v041-tail", data_home=str(tmp_path / "s-v041-tail"))
+    e7.update_from_response({"prompt_tokens": 190_000})
+    msgs_tail = [
+        {"role": "user", "content": "Turn 1 " + ("a" * 60_000)}, {"role": "assistant", "content": "Ok 1"},
+        {"role": "user", "content": "Turn 2 " + ("b" * 240_000)}, {"role": "assistant", "content": "Ok 2"},
+        {"role": "user", "content": "Turn 3 " + ("c" * 240_000)}, {"role": "assistant", "content": "Ok 3"},
+        {"role": "user", "content": "Turn 4 " + ("d" * 270_000)},
+    ]
+    _, _, mid_tail, _ = e7._split(msgs_tail, current_tokens=270_000)
+    assert len(mid_tail) > 2  # turns 2-3 must fold into middle instead of being kept under stale 190K tail_cap
 
 
 
