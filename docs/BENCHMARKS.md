@@ -14,14 +14,14 @@ This document publishes measured results from a **72-minute, 153-call, 40.3M-tok
 
 1. **Sustains effectively unbounded session duration without context "lobotomy":**
    Ran **5 heterogeneous engineering projects + 3 closed-book / memory-only recall exams** inside **one continuous 72-minute session** (`153` LLM calls, `40.3M` cumulative `prompt_tokens`, `0` restarts, `0` crashes, `finish_reason=stop` on every stage).
-2. **Unlocks massive quality gains on tool-heavy large-codebase audits:**
-   On a blind security & defect audit of a **599 KB / 8,125-line Python daemon** (Benchmark `T3`), the model with `epoch-memory` scored **`84.4 / 100` (`8.5 / 9.0` weighted ground-truth defects — 9/9 union)**, a **4.3× jump** over the exact same model running in isolation on a standard harness (`19.4 / 100`). Tier-1 evicted `75` processed file-reading tool outputs into reloadable cards (`C-001..C-075`), allowing the agent to trace all 8,125 lines cleanly without context overflow.
+2. **Unlocks massive quality gains on tool-heavy large-codebase audits (vs. non-paging baseline):**
+   On a blind security & defect audit of a **599 KB / 8,125-line Python daemon** (Benchmark `T3`), the model with `epoch-memory` scored **`84.4 / 100` (`8.5 / 9.0` weighted ground-truth defects — 9/9 union)**, a **4.3× jump** over the exact same model running in isolation on a standard harness *without tool-output paging* (`19.4 / 100`). Tier-1 evicted `75` processed file-reading tool outputs into reloadable cards (`C-001..C-075`), allowing the agent to trace all 8,125 lines cleanly without context overflow. *(Note: this compares against a non-paging baseline on a private benchmark suite; head-to-head comparisons against Claude Code auto-compaction and per-component ablations are not yet published.)*
 3. **Preserves coding quality right across a live Tier-2 Epoch Fold:**
    On Stage 6 — after 40+ minutes of task switching and right across a live **Tier-2 Epoch 1 → Epoch 2 fold at `400,347` active tokens** — the agent wrote a 1,953-LOC sans-IO Rust P2P NAT traversal crate (Benchmark `T5`) passing **`176 / 177` hidden tests (`99.4%`)**, `8/8` public tests, `25/25` own tests, `0` `clippy` warnings, and `0` `unsafe` blocks (`87.1 / 100`, matching fresh isolated single-task runs).
 4. **Delivers verbatim on-demand recall with zero hallucinations:**
    After Tier-2 folding, the agent recalled **5/5 unique stage anchor tokens**, exact numeric configuration parameters (`0.65`, `12000`, `3`), >15 method names with line numbers, exact bug IDs and timings, and protocol timer constants **without calling a single tool (`S7A`)**. When allowed to use only `reload_card` and `hippo_search` (`S7B`, zero disk reads), `reload_card` verbatim-restored complete report outlines and full 33-test `cargo test` output. On 2 unlogged draft details, the model honestly answered `"I don't remember"` (`0` fabrications).
-5. **Preserves prompt / KV-cache efficiency (`96.1%` cache hit rate) and cuts API costs:**
-   By freezing the system prompt at session start, leaving recent turns intact, and only paging dead tool payloads in Tier-1 (deferring Tier-2 until the real ceiling), `epoch-memory` achieved **`96.1%` KV-cache reads** (`38.7M / 40.3M` tokens) — **2.7× cheaper than frequent compaction** and avoiding the `+82%` token bloat of naive linear context growth.
+5. **Preserves prompt / KV-cache efficiency (`96.1%` cache hit rate) and cuts modeled API costs:**
+   By freezing the system prompt at session start, leaving recent turns intact, and only paging dead tool payloads in Tier-1 (deferring Tier-2 until the real ceiling), `epoch-memory` achieved **`96.1%` KV-cache reads** (`38.7M / 40.3M` tokens) — **~2.7× lower modeled cost** than frequent compaction and avoiding the `+82%` modeled token bloat of naive linear context growth (see Section 6 for the exact calculation assumptions).
 
 ### What It CANNOT Do (Honest Boundaries & Known Limitations)
 
@@ -45,7 +45,7 @@ This document publishes measured results from a **72-minute, 153-call, 40.3M-tok
 - **Test date:** December 19, 2026
 - **Package version:** `epoch-memory v0.3.2` (`EpochRefoldContextEngine` + `HippoGraph L4`)
 - **Primary model under test:** `DeepSeek-V4.1-flash (1214)`, `reasoning_effort = high`
-- **Auxiliary Tier-2 compressor:** `GLM-5.3-flash` (local open-weight model)
+- **Tier-2 folding:** deterministic `Epoch-ReFold` (`0` LLM calls; note that Hermes host config had `GLM-5.3-flash` set in `auxiliary.compression` for harness context-length bookkeeping, not invoked by `Epoch-ReFold`)
 - **Context configuration:** `high_water_tokens = 180,000`, `hard_ceiling_tokens = 400,000`
 - **Execution rules:**
   - **1 single continuous agent session** — no restarts, no manual context clears, no subagent delegation (`0` spawned workers; one agent performed every stage sequentially).
@@ -95,7 +95,7 @@ All scores below (`0–100` scale) were produced by the exact same automated ben
 | `Claude Opus 5.5` *(isolated P2P reference)* | — | — | *(ref: `177/177`, `10.0/12` mut.)* | Reference ceiling on `T5` Rust coding |
 | `Qwen4-35B-A3B` *(local, high / avg)* | 14 (high `19.1`, `1.5–3.0/9`) | 82 (high `83.6`, xhigh `85.7`) | 88.2 (`175–176/177`, `7–8/12` mut.) | Local open-weight model |
 | `Qwen3.8-Flash-Next` *(local, avg / xhigh)* | 13 (xhigh `17.2`, `0.5–3.5/9`) | 82 (xhigh `86.7`) | 83.4 (`173–176/177`, `0–10/12` mut.) | Local open-weight model |
-| `GLM-5.3-flash` *(local, avg / high / max)* | 10 (high `11.5`, `1.0–1.5/9`) | 69 (max `74.1`) | *(ref GPU: `1–177/177`, `5.3/12` mut.)* | Used as auxiliary Tier-2 compressor in this test |
+| `GLM-5.3-flash` *(local, avg / high / max)* | 10 (high `11.5`, `1.0–1.5/9`) | 69 (max `74.1`) | *(ref GPU: `1–177/177`, `5.3/12` mut.)* | Local open-weight model (second stress-test target in Section 8) |
 
 ### Key Takeaways From the Benchmark Scores
 
@@ -123,15 +123,15 @@ Every answer given in `S4` (mid-session recall), `S7A` (final 16-question exam w
 
 ## 6. Token Consumption & API Cost Economics
 
-How does `epoch-memory` compare against **(A) no memory / raw linear growth** and **(B) classic frequent compaction** over the exact same 153-call workload?
+How does the **measured** `epoch-memory` run compare against **modeled estimates** of **(A) no memory / raw linear growth** and **(B) classic frequent compaction** over the exact same 153-call workload?
 
 Pricing reference (illustrative DeepSeek-class API tier: `$0.15 / 1M` uncached input, `$0.003 / 1M` KV-cache read, `$0.60 / 1M` output; `421,690` output tokens constant across modes):
 
 | Strategy (153 API Calls, 5 Projects) | Cumulative `prompt_tokens` | Peak Active Window | KV-Cache Hit Rate | Uncached Input Tokens | Estimated Cost *(with KV-Cache)* | Estimated Cost *(no KV-Cache)* | Reliability & Recall |
 |---|---:|---:|---:|---:|---:|---:|---|
 | **`epoch-memory` (Measured)** | **40.3M** | **~400K** | **96.1%** | **1.57M** | **$0.60** | **$6.30** | Zero crashes; verbatim `reload_card`; `84.4` on `T3`, `87.1` on `T5` |
-| **No Memory (Linear Growth in 1M+ Window)** | `>= 73.5M` *(+82%)* | `>= 836K–1M+` | ~97% *(if fits)* | ~2.2M | $0.70 *(high latency & lost-in-the-middle)* | **$11.28** *(+79%)* | Crashes 200K–400K models by Stage 3; severe attention degradation |
-| **Classic Frequent Compaction** *(summarize every ~15 turns to ~160K)* | ~25.0M | ~200K | **~65%** *(prefix broken on every fold)* | **~8.75M** | **$1.61 (2.7× MORE expensive!)** | $4.00 | Frequent prefix invalidation + loss of verbatim tool outputs & details |
+| **No Memory — Linear Growth in 1M+ Window (Modeled)** | `>= 73.5M` *(+82%)* | `>= 836K–1M+` | ~97% *(if fits)* | ~2.2M | $0.70 *(high latency & lost-in-the-middle)* | **$11.28** *(+79%)* | Crashes 200K–400K models by Stage 3; severe attention degradation |
+| **Classic Frequent Compaction (Modeled)** *(summarize every ~15 turns to ~160K)* | ~25.0M | ~200K | **~65%** *(prefix broken on every fold)* | **~8.75M** | **$1.61 (2.7× MORE expensive!)** | $4.00 | Frequent prefix invalidation + loss of verbatim tool outputs & details |
 
 **Why `epoch-memory` beats frequent compaction on real-world cached API bills:**
 Even though aggressive compaction sends fewer *total* prompt tokens (`~25M` vs `40.3M`), rewriting the conversation prefix every 10–15 turns destroys prompt / KV-cache locality. Because uncached input tokens typically cost **10×–50× more** than cached reads, `epoch-memory`'s cache-preserving design (`96.1%` hit rate) ends up **~2.7× cheaper** than frequent compaction while retaining verbatim card access and zero context lobotomy.
@@ -140,8 +140,8 @@ Even though aggressive compaction sends fewer *total* prompt tokens (`~25M` vs `
 
 ## 7. Reproducible Local Benchmark & Upcoming Multi-Model Tests
 
-- **Local zero-dependency benchmark:** Anyone can run `python benchmarks/bench_local.py` (no GPU or API keys required) to verify `~4 ms` p50 hybrid `BM25 + Entity-PPR` recall over 500 records, `4.8×` Tier-1 paging reduction with verbatim `reload_card`, `0.0%` memory decay across a `+5-year` OS clock jump and `1,000` background `cron` turns, and `0` `superseded` fact leaks.
-- **Upcoming multi-model long-horizon tests:** The private multi-project evaluation corpora are not bundled in this repository, but we plan to run the same long-horizon multi-project protocol across additional model families — **Claude, Gemini, GPT, and Qwen** — and publish comparative telemetry, recall accuracy, and cost tables in this document.
+- **Local zero-dependency benchmark (`v0.4.1`):** Anyone can run `python benchmarks/bench_local.py` (no GPU or API keys required) to verify `~7 ms` p50 hybrid `BM25 + Entity-PPR` recall over 500 records (with 3-layer `MemoryGuard` active), `4.75×` Tier-1 paging reduction with verbatim `reload_card`, `0.0%` memory decay across a `+5-year` OS clock jump and `1,000` background `cron` turns, and `0` `superseded` fact leaks.
+- **Upcoming multi-model & ablation tests:** The private multi-project evaluation corpora are not bundled in this repository. Planned work includes running the same long-horizon protocol on additional model families (**Claude, Gemini, GPT, Qwen**) and publishing per-component ablations (Tier-1 cards vs. HippoGraph L4 vs. full stack).
 
 ---
 
@@ -152,7 +152,7 @@ Executed on **December 20, 2026** using the exact same 8-stage continuous single
 ### Run Configuration & Exact Context Window
 - **Model:** `GLM-5.3-flash` (local open-weight serving, single sequential stream, `reasoning_effort = high`, `max_tokens = None` — unrestricted output up to EOS).
 - **Physical server context window (`max_model_len`):** **`524,288` tokens (`512K`)**.
-- **Harness-configured `context_length`:** **`389,120` tokens (`380K`)** (auxiliary Tier-2 compressor matched at `389,120`).
+- **Harness-configured `context_length`:** **`389,120` tokens (`380K`)** (Hermes host `auxiliary.compression.context_length` matched to `389,120`; `Epoch-ReFold` Tier-2 itself made `0` LLM calls).
 - **Effective `Epoch-ReFold` thresholds:** `high_water_tokens = 180,000`, `effective_hard_ceiling = 280,166` (`72%` auto-cap of configured `389,120`). Because this ceiling is lower than the `400,000` ceiling used for `DeepSeek-V4.1-flash`, this run went through **two live Tier-2 Epoch folds (`ep=1 → 2 → 3`)** instead of one.
 
 ### Stage-by-Stage Telemetry (58-Minute Session)

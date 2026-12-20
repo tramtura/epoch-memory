@@ -36,7 +36,16 @@ Most AI agent memory and context-management stacks suffer from three structural 
    - `epoch-memory` avoids both by decaying strictly on **interactive user turns** (`cron`/`subagent`/`mcp` emit `0` ticks; idle time and clock jumps cause `0` decay) plus **local domain interference** scoped to shared entities.
 3. **Stale Fact Leakage & Blind Prefetch Noise:** naive RAG injects outdated versions alongside current facts and blindly reinforces noisy hits simply because they appeared in `SELECT`.
 
-`epoch-memory` solves all three in a **zero-dependency Python 3.10+ package** (stdlib + SQLite FTS5; optional `numpy`) that plugs cleanly into **OpenCode**, **Hermes**, **any Python/LangGraph/OpenAI/Anthropic loop**, and **any MCP-capable harness**.
+`epoch-memory` solves all three in a **zero-dependency Python 3.10+ library** (stdlib + SQLite FTS5; optional `numpy`).
+
+### Scope & Harness Compatibility (What It Is — and Is Not)
+
+`epoch-memory` is an **embeddable memory & context-paging library** (`1 data_dir = 1 user/agent`), **not** a full agent runtime, action-approval engine, or multi-tenant SaaS database with row-level RBAC (those belong to the host platform).
+
+| Harness Type | Active Layers | Examples |
+|---|---|---|
+| **Open harnesses** (can rewrite `messages[]` before each LLM call) | **Full stack:** `HippoGraph L4` + `Epoch-ReFold L3/L5` (`C-NNN` cards, Tier-2 bridge) | **Hermes**, **OpenCode**, custom Python / LangGraph / OpenAI / Anthropic loops (`MemorySession`) |
+| **Closed harnesses** (host owns context compaction internally) | **`HippoGraph L4` only** via MCP (`--no-context-tools`) + lifecycle hooks | **Claude Code**, **Codex CLI**, **Cline**, **Roo Code** |
 
 ---
 
@@ -62,7 +71,7 @@ flowchart LR
 
 1. **`HippoGraph L4` — Bitemporal Associative Memory with Event-Driven Forgetting & 3-Layer `MemoryGuard` (`v0.4.1`):**
    - **Hybrid Recall + Adaptive Paid Recall:** SQLite `FTS5/BM25` + Entity Personalized PageRank (`Entity-PPR`) + optional OpenAI-compatible dense vectors (`ResilientEmbedder`, 100% offline when `embed_url=""`). Short hits (`<= 280` chars) return verbatim; long hits return compact skeletons (`<= 200` chars, `truncated=true`) paired with batch **`hippo_read(rec_ids)`** (1..10 full records) and **`session_only=true`** filtering.
-   - **3-Layer `MemoryGuard`:** Layer 1 offline NFKC/invisible-char normalization + secret/Shannon-entropy + RU/EN prompt-injection scanner runs **strictly before** external embeddings and disk writes; optional Layer 2 isolated LLM classifier (`guard_fn` or HTTP OpenAI endpoint, fail-safe to `PROVISIONAL`); Layer 3 metadata-only `quarantine` log, `trust='confirmed'|'provisional'` (two-session rule; `provisional` never overwrites an active `confirmed` slot), and read-side `is_clean_output()` filtering on Push/Prefetch.
+   - **3-Layer `MemoryGuard`:** Layer 1 offline NFKC/invisible-char normalization + secret/Shannon-entropy + RU/EN prompt-injection scanner runs **strictly before** external embeddings and disk writes; optional Layer 2 isolated LLM classifier (`guard_fn` or HTTP OpenAI endpoint, fail-safe to `PROVISIONAL`); Layer 3 metadata-only `quarantine` log, `trust='confirmed'|'provisional'` (two-session rule; in strict `default_trust="provisional"` mode, modifying or superseding a `confirmed` slot returns `requires_confirmation: true` instead of overwriting silently; in default `confirmed` mode an agent with write tools can explicitly call `hippo_supersede`), and read-side `is_clean_output()` filtering on Push/Prefetch.
    - **Bitemporal `superseded_by`:** updating a `slot_id` (or calling `hippo_supersede`) marks the old record `superseded` / `refuted` — auditable forever, never leaked into active recall.
    - **Event-Driven Forgetting (0 wall-clock dependence):** `half_life = 150` interactive turns (`600` for `decision`/`architecture`/`user_pref`/`confirmed`; `pinned=True` never decays), `+5` local domain interference on shared entities, separate reinforcement (long records reinforced only on `hippo_read`), and `observe_turn_feedback` utility grading.
    - **Start-of-Session Push:** freezes top active confirmed clean decisions into the system prompt once at session start (byte-stable for KV-cache).
@@ -102,9 +111,9 @@ Every threshold is configurable for small (`32K–64K`) or large (`200K–512K`)
 Full methodology, cross-model comparison tables, recall audit, and API cost analysis are published in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
 
 ### 72-Minute / 40.3M-Token Long-Horizon Stress Test (`DeepSeek-V4.1-flash 1214`, `reasoning=high`)
-In a single continuous **72-minute session** (`153` LLM calls, `0` restarts, `0` subagents) across **5 heterogeneous projects + 3 recall exams** (`high_water=180K`, `hard_ceiling=400K`, `GLM-5.3-flash` Tier-2 compressor):
-- **40.3M cumulative `prompt_tokens` with `96.1%` KV-cache hit rate** (`38.7M` cached reads) — **`132` heavy tool outputs (`1.58 MB`)** paged to `C-001..C-132` cards and a live **Tier-2 Epoch 1 → 2 fold at `400,347` tokens** (`~2.7×` cheaper than frequent compaction on cached APIs and avoiding `+82%` linear context bloat).
-- **4.3× jump on large-codebase blind audit (`T3`, 599 KB / 8,125 LOC):** **`84.4 / 100`** (`8.5 / 9.0` ground-truth defects — **9/9 union**) vs `19.4 / 100` for the same model isolated without paging.
+In a single continuous **72-minute session** on Hermes (`153` LLM calls, `0` restarts, `0` subagents, `0` LLM calls for Tier-2 folding) across **5 heterogeneous private benchmark projects + 3 recall exams** (`high_water=180K`, `hard_ceiling=400K`):
+- **40.3M cumulative `prompt_tokens` with `96.1%` KV-cache hit rate** (`38.7M` cached reads) — **`132` heavy tool outputs (`1.58 MB`)** paged to `C-001..C-132` cards and a live deterministic **Tier-2 Epoch 1 → 2 fold at `400,347` tokens** (`~2.7×` lower *modeled* cached-API cost vs. frequent compaction; avoids `+82%` *modeled* linear context bloat).
+- **4.3× jump on large-codebase blind audit (`T3`, 599 KB / 8,125 LOC):** **`84.4 / 100`** (`8.5 / 9.0` ground-truth defects — **9/9 union**) vs. `19.4 / 100` for the exact same model on an isolated baseline *without tool-output paging* (not compared against Claude Code compaction or other memory frameworks yet).
 - **Zero coding degradation across Tier-2 folding (`T5`, offline Rust P2P NAT crate):** **`87.1 / 100`** (**`176 / 177 = 99.4%`** hidden tests, `0` `clippy` warnings, `0` `unsafe`) on Stage 6 after 40+ minutes of task switching.
 - **Exact recall & zero hallucinations:** **5/5** stage anchors, numeric parameters, method line numbers, and protocol timers recalled in pure context (`0` tools); verbatim full `cargo test` and report logs restored via `reload_card` (`0` disk reads); honest `"I don't remember"` on 2 unlogged draft details.
 
@@ -115,7 +124,7 @@ In the same 8-stage continuous session (`58 min`, `160` calls, `29.7M` `prompt_t
 - **`T5` Rust coding:** **`0.0 / 100`** — hit `95/95` iterations due to a repeated identical `patch` loop (not memory loss; honest recall confirmed the red build with `0` hallucinations).
 - **Recall:** `5/5` stage anchors and `49/49` disk-checked details exact after 2 Tier-2 folds; model self-detected cross-session anchor collisions in `hippo_search`. Full breakdown: [docs/BENCHMARKS.md](docs/BENCHMARKS.md#8-second-long-horizon-stress-test-glm-53-flash-reasoninghigh-local-serving).
 
-> **Honest boundaries & roadmap:** `epoch-memory` gives agents **effectively unbounded session longevity**, *not* a larger raw single-turn physical attention window; unlogged micro-details do not survive Tier-2 folds verbatim, and recall discipline depends on model tool-use quality (see full limits and `v0.4.0` fixes in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)). **Additional model families (Claude, Gemini, GPT, Qwen) are planned** and will be added to [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
+> **Honest boundaries & roadmap:** `epoch-memory` gives agents **effectively unbounded session longevity**, *not* a larger raw single-turn physical attention window; unlogged micro-details do not survive Tier-2 folds verbatim, and recall discipline depends on model tool-use quality. Author-run stress tests so far cover 2 model families (`DeepSeek` and `GLM`) on a private benchmark suite without per-component ablations yet (see full limits and `v0.4.0` fixes in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)). **Additional model families (Claude, Gemini, GPT, Qwen) and ablations are planned.**
 
 ### Reproducible Local Benchmark (Zero Dependencies)
 No GPU or API keys needed — verifies `~7ms` p50 hybrid search over 500 records (with 3-layer `MemoryGuard` active), `4.75×` Tier 1 reduction with verbatim card reload, `0.0%` loss across `+5-year` OS clock jump & `1,000` non-interactive `cron` turns, and `0` superseded leaks:
