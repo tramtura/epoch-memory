@@ -16,7 +16,7 @@ def run_demo_loop(data_dir: Path) -> None:
     # Session 1: agent stores a decision autonomously and finishes an interactive turn (+1 event tick)
     with MemorySession(data_dir, session_id="demo-s1", context_length=200_000) as mem:
         _system_prompt = "You are an autonomous assistant.\n\n" + mem.system_prompt_addition()
-        _tools = mem.openai_tools()  # 6 tools: hippo_* + commit_note / reload_card / fold_epoch
+        _tools = mem.openai_tools()  # 7 tools: hippo_* (incl. hippo_read) + commit_note / reload_card / fold_epoch
 
         mem.handle_tool_call(
             "hippo_remember",

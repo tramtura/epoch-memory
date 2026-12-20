@@ -19,6 +19,10 @@ Pass these directly to `HippoGraphStore(...)` or through `MemorySession(...)`.
 | `prefetch_min_score` | `0.40` | `0.35 – 0.60` | Minimum hybrid score for automatic per-turn `prefetch` injection | **< 0.30:** noisy false-positive injections on casual turns. **> 0.65:** prefetch becomes nearly silent (model must call `hippo_search` manually). |
 | `dense_min_cosine` | `0.45` | `0.35 – 0.65` | Minimum cosine similarity for dense vector candidates when `embed_url` is set | **< 0.30:** unrelated vectors enter candidate pool. **> 0.70:** paraphrases/synonyms stop matching. |
 | `use_fts` | `True` | `True / False` | Uses SQLite `FTS5` (`unicode61 remove_diacritics 2`); auto-falls back to Python BM25 if SQLite lacks FTS5 | Set `False` only for debugging or exotic SQLite builds without FTS5. |
+| `search_min_score` *(MemorySession)* | `0.18` | `0.15 – 0.40` | Minimum score for explicit `hippo_search` (`found: false` below floor; `0.0` when `include_inactive=true`). Note: in offline BM25+PPR mode a single-word overlap scores ~`0.30`; raise to `0.35–0.40` for stricter refusal of stray 1-word matches | **0.0:** disables honest refusal. **> 0.45:** explicit search misses weak valid associations. |
+| `skeleton_threshold` / `skeleton_chars` | `280` / `200` | `200–500` / `140–300` | Adaptive recall boundary: records `<= skeleton_threshold` return verbatim; longer records return a head+tail skeleton `<= skeleton_chars` (call `hippo_read` for full text) | Too low forces extra `hippo_read` hops on short facts; too high bloats search results. |
+| `default_trust` / `two_session_categories` | `"confirmed"` / `{"user_pref"}` | `"confirmed"` or `"provisional"` | Controls Layer 3 trust policy; `provisional` records are hidden from Push/Prefetch, cannot be pinned, and cannot overwrite an active `confirmed` slot until confirmed across a second session | Setting `"provisional"` globally increases safety against poisoned writes at the cost of needing two-session confirmation. |
+| `recall_log_enabled` | `False` | `True / False` | Opt-in ring-buffered `recall_log` (max 2,000 events, skipped in `read_only=True`). Disabled by default to avoid unnecessary SQLite `PRAGMA data_version` cache invalidations on pure reads | Enabling on heavy multi-process workloads adds small writes per search/read. |
 
 ### Ranking & Feedback Mechanics (Fixed Structural Invariants)
 - **Signal weights:** `(dense=0.35, lexical/BM25=0.35, entity-PPR=0.30)` when an embedder returns a non-zero vector; `(lexical=0.60, entity-PPR=0.40)` in offline / zero-vector fallback mode.
@@ -71,10 +75,17 @@ Pass via `ResilientEmbedder(...)` directly or through `MemorySession(..., embed_
 - `EPOCH_MEMORY_EMBED_URL` — optional embedding endpoint URL.
 - `EPOCH_MEMORY_EMBED_MODEL` — optional embedding model name (required for OpenAI / Ollama / OpenRouter).
 - `EPOCH_MEMORY_EMBED_API_KEY` — optional Bearer API key for the embedding endpoint.
-- `EPOCH_MEMORY_READ_ONLY` — set to `1` to disable writes (`mcp_server.py`).
+- `EPOCH_MEMORY_GUARD_URL` — optional OpenAI-compatible `/chat/completions` URL for Layer 2 LLMGuard.
+- `EPOCH_MEMORY_GUARD_MODEL` — optional model ID for Layer 2 LLMGuard.
+- `EPOCH_MEMORY_GUARD_API_KEY` — optional Bearer API key for Layer 2 LLMGuard.
+- `EPOCH_MEMORY_DEFAULT_TRUST` — default trust level (`confirmed` or `provisional`).
+- `EPOCH_MEMORY_RECALL_LOG` — set to `1` to enable ring-buffered `recall_log` telemetry in SQLite.
+- `EPOCH_MEMORY_READ_ONLY` — set to `1` to disable writes (`mcp_server.py`, `hooks_cli.py`, OpenCode).
 - `EPOCH_MEMORY_PYTHON` — Python executable path for the OpenCode plugin (default: `python3`).
 
-OpenCode plugin options (`adapters/opencode/index.js`): `pythonBin`, `dataDir`, `embedUrl`, `pruneMinChars` (`1200`), `protectedUserTurns` (`2`), `minReclaimTokens` (`20000`).
+OpenCode plugin options (`adapters/opencode/index.js`): `pythonBin`, `dataDir`, `embedUrl`, `readOnly`, `pruneMinChars` (`1200`), `protectedUserTurns` (`2`), `minReclaimTokens` (`20000`).
+
+> **Note on harness Tier-2 compressor alignment:** If your harness runs an auxiliary LLM compressor alongside `Epoch-ReFold`, keep `auxiliary.compression.context_length >= hard_ceiling_tokens` (and verify `EpochRefoldContextEngine.get_status()["effective_hard_ceiling"]` / `config_warnings`), so the ceiling is not silently clamped downward.
 
 ---
 

@@ -33,10 +33,10 @@ This document publishes measured results from a **72-minute, 153-call, 40.3M-tok
    Strong tool-using models voluntarily call `commit_note`, `reload_card`, and `hippo_search` without reminders. Smaller or weaker models may under-use `reload_card` or forget to persist key findings unless guided by [SKILL.md](../SKILL.md). Multi-model testing is planned to quantify this variance.
 4. **Finite in-context card catalog:**
    After hundreds of evicted `C-NNN` cards, the compact in-prompt catalog eventually trims the oldest entries; retrieving very old facts then relies on `HippoGraph L4` search (`BM25 + Entity-PPR + optional dense embeddings`).
-5. **Three concrete `v0.3.2` limitations uncovered by this stress test (scheduled for `v0.4.0`):**
-   - **`hippo_search` snippet truncation (~450 chars):** long `L4/L5` notes returned by `hippo_search` had their tail truncated, hiding numeric parameters stored at the end of a long note (`v0.4.0` adds `hippo_read(rec_id)` for full-text retrieval).
-   - **Cross-session search mixing:** `hippo_search` mixed matching records from older sessions alongside the current session (`v0.4.0` adds `session_only: bool` filtering and current-session boost).
-   - **Compressor `context_length` alignment:** if the harness configures an auxiliary Tier-2 compressor with a smaller `context_length` than `hard_ceiling_tokens`, the ceiling auto-clamps downward and can emit a spurious warning before succeeding (`v0.4.0` enforces config alignment checks).
+5. **Three concrete `v0.3.2` limitations uncovered by this stress test — resolved in `v0.4.0`:**
+   - **Long-record snippet truncation:** resolved in `v0.4.0` via adaptive skeletons (`<= 280` chars full / `> 280` chars compact `<= 200`-char skeleton) paired with batch **`hippo_read(rec_ids)`** returning 1..10 verbatim full records without truncation (measured **4.5×** text reduction on 6 long search hits).
+   - **Cross-session search mixing:** resolved in `v0.4.0` via **`session_only: bool`** candidate-level filtering in `hippo_search` (works even behind 100+ foreign hits) plus a soft tie-break preference for the current session when `session_only=false`.
+   - **Threshold & compressor alignment visibility:** `v0.4.0` exposes `config_hwm`, `config_hard`, `effective_hwm`, `effective_hard_ceiling`, and `config_warnings` in `EpochRefoldContextEngine.get_status()` whenever `hard_ceiling_tokens > context_length`. (Note: auxiliary harness compressor `context_length` alignment remains a harness-side config setting, e.g. setting `auxiliary.compression.context_length >= hard_ceiling_tokens`.)
 
 ---
 

@@ -20,6 +20,8 @@ import urllib.request
 from collections import OrderedDict
 from typing import Callable, List, Optional
 
+from .guard import _NO_REDIRECT_OPENER, _ensure_url_suffix, _validate_http_url
+
 logger = logging.getLogger(__name__)
 
 _MAX_RESPONSE_BYTES = 8 * 1024 * 1024
@@ -41,7 +43,7 @@ class ResilientEmbedder:
         max_chars: int = 700,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
-        self.embed_url = self._validate_url(embed_url)
+        self.embed_url = _validate_http_url(embed_url, name="embed_url")
         self.model = (model or os.environ.get("EPOCH_MEMORY_EMBED_MODEL", "")).strip()
         self.api_key = (api_key or os.environ.get("EPOCH_MEMORY_EMBED_API_KEY", "")).strip()
         self.live_timeout = float(live_timeout)
@@ -55,17 +57,6 @@ class ResilientEmbedder:
         self._down_until = 0.0
         self._embed_key = "inputs"  # TEI uses "inputs"; auto-falls back to custom "texts" on HTTP 400/422
         self.stats = {"hits": 0, "live": 0, "failures": 0, "fallbacks": 0}
-
-    @staticmethod
-    def _validate_url(url: str) -> str:
-        url = (url or "").strip()
-        if not url:
-            return ""
-        parsed = urllib.parse.urlparse(url)
-        if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            logger.warning("hippograph: embed_url must be http(s); embeddings disabled")
-            return ""
-        return url
 
     @property
     def enabled(self) -> bool:
@@ -100,9 +91,15 @@ class ResilientEmbedder:
                     self._down_until = self._clock() + self.cooldown_sec
                 self.stats["failures"] += 1
                 self.stats["fallbacks"] += 1
-            logger.debug("hippograph embedder unavailable (%s); BM25+PPR only for %.0fs", exc, self.cooldown_sec)
+            logger.debug(
+                "hippograph embedder unavailable (%s); BM25+PPR only for %.0fs",
+                type(exc).__name__,
+                self.cooldown_sec,
+            )
             return self._zero()
         with self._lock:
+            if self.dim and self.dim != len(vec):
+                self._cache.clear()
             self.dim = len(vec)
             self.stats["live"] += 1
             if self.cache_size:
@@ -118,14 +115,19 @@ class ResilientEmbedder:
         request = urllib.request.Request(
             url, data=json.dumps(body).encode("utf-8"), method="POST", headers=headers,
         )
-        with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 - scheme validated above
+        with _NO_REDIRECT_OPENER.open(request, timeout=timeout) as response:  # noqa: S310 - scheme validated, no redirects
             return json.loads(response.read(_MAX_RESPONSE_BYTES))
 
     def _post(self, text: str, timeout: float) -> List[float]:
-        openai_style = self.embed_url.rstrip("/").endswith("/embeddings")
+        parts = urllib.parse.urlsplit(self.embed_url)
+        path = parts.path.rstrip("/")
         url = self.embed_url
-        if not openai_style and urllib.parse.urlparse(url).path in ("", "/"):
-            url = url.rstrip("/") + "/embed"
+        if path.endswith("/v1"):
+            url = _ensure_url_suffix(url, "/embeddings")
+            path += "/embeddings"
+        openai_style = path.endswith("/embeddings")
+        if not openai_style and parts.path in ("", "/"):
+            url = _ensure_url_suffix(url, "/embed")
         if openai_style:
             body: dict = {"input": [text]}
             if self.model:
@@ -149,6 +151,10 @@ class ResilientEmbedder:
             raw = payload["embeddings"][0]
         else:
             raise ValueError("unrecognized embedding response schema")
+        if not isinstance(raw, list) or not raw or not all(
+            isinstance(x, (int, float)) and not isinstance(x, bool) for x in raw
+        ):
+            raise ValueError("embedding payload must be a non-empty list of numbers")
         vec = [float(x) for x in raw]
         norm = math.sqrt(sum(x * x for x in vec))
         if not vec or norm <= 1e-9 or not math.isfinite(norm):

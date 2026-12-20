@@ -19,6 +19,10 @@
 | `prefetch_min_score` | `0.40` | `0.35 – 0.60` | Минимальный гибридный балл для автоматической подстановки в `prefetch` на каждом ходе | **< 0.30:** ложные подмешивания на бытовых репликах. **> 0.65:** `prefetch` почти замолкает (модели придётся чаще звать `hippo_search` вручную). |
 | `dense_min_cosine` | `0.45` | `0.35 – 0.65` | Минимальное косинусное сходство для векторных кандидатов при включённом `embed_url` | **< 0.30:** в кандидаты попадают посторонние записи. **> 0.70:** перестают ловиться синонимы и перефразировки. |
 | `use_fts` | `True` | `True / False` | Использовать SQLite `FTS5` (`unicode61 remove_diacritics 2`); при отсутствии FTS5 есть авто-фоллбэк на Python BM25 | Выключать имеет смысл только для отладки или сборок SQLite без FTS5. |
+| `search_min_score` *(MemorySession)* | `0.18` | `0.15 – 0.40` | Порог честного отказа для `hippo_search` (`found: false` ниже порога; `0.0` при `include_inactive=true`). В офлайн-режиме BM25+PPR случайное совпадение 1 слова даёт ~`0.30`; для более строгого отсечения поднимайте до `0.35–0.40` | **0.0:** отключает честный отказ. **> 0.45:** явный поиск теряет слабые полезные ассоциации. |
+| `skeleton_threshold` / `skeleton_chars` | `280` / `200` | `200–500` / `140–300` | Порог адаптивного recall: записи `<= 280` симв. отдаются целиком; длиннее — компактным скелетом `<= 200` симв. (полный текст через `hippo_read`) | Слишком низкий вынуждает делать лишний вызов `hippo_read` на коротких фактах; слишком высокий раздувает выдачу. |
+| `default_trust` / `two_session_categories` | `"confirmed"` / `{"user_pref"}` | `"confirmed"` или `"provisional"` | Политика доверия Слоя 3: `provisional`-записи скрыты из Push/Prefetch, не закрепляются (`pinned=0`) и не вытесняют активный `confirmed`-слот до подтверждения из другой сессии | Глобальный `"provisional"` усиливает защиту от отравления памяти, но требует подтверждения во 2-й сессии. |
+| `recall_log_enabled` | `False` | `True / False` | Опциональный кольцевой журнал `recall_log` (до 2 000 событий, выключен в `read_only=True`). Выключен по умолчанию, чтобы чистое чтение не сбрасывало кэш других процессов через `PRAGMA data_version` | При включении добавляет небольшую запись в SQLite на каждый поиск/чтение. |
 
 ### Фиксированные структурные инварианты ранжирования и обратной связи
 - **Веса сигналов:** `(dense=0.35, lexical/BM25=0.35, entity-PPR=0.30)` при рабочем эмбеддере; `(lexical=0.60, entity-PPR=0.40)` в офлайн-режиме / при нулевом векторе.
@@ -71,10 +75,17 @@
 - `EPOCH_MEMORY_EMBED_URL` — URL сервиса эмбеддингов (опционально).
 - `EPOCH_MEMORY_EMBED_MODEL` — имя модели эмбеддингов (обязательно для OpenAI / Ollama / OpenRouter).
 - `EPOCH_MEMORY_EMBED_API_KEY` — опциональный Bearer-ключ для сервиса эмбеддингов.
-- `EPOCH_MEMORY_READ_ONLY` — `1` для режима только чтения (`mcp_server.py`).
+- `EPOCH_MEMORY_GUARD_URL` — опциональный OpenAI-совместимый `/chat/completions` URL для LLM-гварда Слоя 2.
+- `EPOCH_MEMORY_GUARD_MODEL` — имя модели для LLM-гварда Слоя 2.
+- `EPOCH_MEMORY_GUARD_API_KEY` — опциональный Bearer-ключ для LLM-гварда.
+- `EPOCH_MEMORY_DEFAULT_TRUST` — политика доверия по умолчанию (`confirmed` или `provisional`).
+- `EPOCH_MEMORY_RECALL_LOG` — `1` для включения кольцевого журнала `recall_log` в SQLite.
+- `EPOCH_MEMORY_READ_ONLY` — `1` для режима только чтения (`mcp_server.py`, `hooks_cli.py`, OpenCode).
 - `EPOCH_MEMORY_PYTHON` — путь к интерпретатору Python для плагина OpenCode (по умолчанию `python3`).
 
-Опции плагина OpenCode (`adapters/opencode/index.js`): `pythonBin`, `dataDir`, `embedUrl`, `pruneMinChars` (`1200`), `protectedUserTurns` (`2`), `minReclaimTokens` (`20000`).
+Опции плагина OpenCode (`adapters/opencode/index.js`): `pythonBin`, `dataDir`, `embedUrl`, `readOnly`, `pruneMinChars` (`1200`), `protectedUserTurns` (`2`), `minReclaimTokens` (`20000`).
+
+> **Согласованность с Tier-2 компрессором харнеса:** если в харнесе подключён вспомогательный LLM-компрессор, держите `auxiliary.compression.context_length >= hard_ceiling_tokens` и проверяйте `EpochRefoldContextEngine.get_status()["effective_hard_ceiling"]` / `config_warnings`, чтобы потолок не поджимался молча вниз.
 
 ---
 

@@ -60,11 +60,12 @@ flowchart LR
 
 ### Key Mechanisms
 
-1. **`HippoGraph L4` — Bitemporal Associative Memory with Event-Driven Forgetting:**
-   - **Hybrid Recall:** SQLite `FTS5/BM25` + Entity Personalized PageRank (`Entity-PPR`) + optional OpenAI-compatible dense vectors via a circuit-breaker `ResilientEmbedder` (100% offline when `embed_url=""`).
+1. **`HippoGraph L4` — Bitemporal Associative Memory with Event-Driven Forgetting & 3-Layer `MemoryGuard` (`v0.4.0`):**
+   - **Hybrid Recall + Adaptive Paid Recall:** SQLite `FTS5/BM25` + Entity Personalized PageRank (`Entity-PPR`) + optional OpenAI-compatible dense vectors (`ResilientEmbedder`, 100% offline when `embed_url=""`). Short hits (`<= 280` chars) return verbatim; long hits return compact skeletons (`<= 200` chars, `truncated=true`) paired with batch **`hippo_read(rec_ids)`** (1..10 full records) and **`session_only=true`** filtering.
+   - **3-Layer `MemoryGuard`:** Layer 1 offline NFKC/invisible-char normalization + secret/Shannon-entropy + RU/EN prompt-injection scanner runs **strictly before** external embeddings and disk writes; optional Layer 2 isolated LLM classifier (`guard_fn` or HTTP OpenAI endpoint, fail-safe to `PROVISIONAL`); Layer 3 metadata-only `quarantine` log, `trust='confirmed'|'provisional'` (two-session rule; `provisional` never overwrites an active `confirmed` slot), and read-side `is_clean_output()` filtering on Push/Prefetch.
    - **Bitemporal `superseded_by`:** updating a `slot_id` (or calling `hippo_supersede`) marks the old record `superseded` / `refuted` — auditable forever, never leaked into active recall.
-   - **Event-Driven Forgetting (0 wall-clock dependence):** `half_life = 150` interactive turns (`600` for `decision`/`architecture`/`user_pref`/`confirmed`; `pinned=True` never decays), `+5` local domain interference on shared entities, and `observe_turn_feedback` utility grading.
-   - **Start-of-Session Push:** freezes top active decisions into the system prompt once at session start (byte-stable for KV-cache).
+   - **Event-Driven Forgetting (0 wall-clock dependence):** `half_life = 150` interactive turns (`600` for `decision`/`architecture`/`user_pref`/`confirmed`; `pinned=True` never decays), `+5` local domain interference on shared entities, separate reinforcement (long records reinforced only on `hippo_read`), and `observe_turn_feedback` utility grading.
+   - **Start-of-Session Push:** freezes top active confirmed clean decisions into the system prompt once at session start (byte-stable for KV-cache).
 
 2. **`Epoch-ReFold L3/L5` — Two-Tier Demand-Driven Context Paging:**
    - **Tier 1 (`prune_tool_results_only`):** evicts ONLY heavy dead `role="tool"` outputs from completed past turns into verbatim reloadable cards (`C-001`, `C-002`, ...) via `reload_card()`. Never touches active/recent turns or `user`/`assistant` text.

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "epoch-memory"
-version = "0.3.2"
+version = "0.4.0"
 description = "Event-driven episodic memory (HippoGraph) & demand-driven context paging (Epoch-ReFold) for open AI agent harnesses."
 readme = "README.md"
 license = "Apache-2.0"
