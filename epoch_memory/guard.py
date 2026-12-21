@@ -250,6 +250,7 @@ def _find_high_entropy(text: str) -> bool:
 
 _MAX_JSON_SCAN_CHARS = 2_000_000
 _MAX_JSON_SCAN_DEPTH = 6
+_MAX_JSON_CONTAINER_DEPTH = 128
 
 
 def _scan_secret_raw(text: str, *, entropy: bool = True) -> Optional[str]:
@@ -282,50 +283,74 @@ def _scan_secret_raw(text: str, *, entropy: bool = True) -> Optional[str]:
     return None
 
 
-def _scan_json_strings(obj: Any, raw_scan: Callable[[str], Optional[str]], depth: int = 0) -> Optional[str]:
-    if depth > _MAX_JSON_SCAN_DEPTH:
-        return None
+def _scan_json_strings(
+    obj: Any, raw_scan: Callable[[str], Optional[str]], depth: int = 0, cdepth: int = 0
+) -> Optional[str]:
     if isinstance(obj, str):
         pat = raw_scan(obj)
         if pat is not None:
             return pat
         # Вложенный сериализованный JSON (например tool_result -> function.arguments) с общим бюджетом глубины
-        if depth < _MAX_JSON_SCAN_DEPTH and len(obj) <= _MAX_JSON_SCAN_CHARS:
+        if len(obj) <= _MAX_JSON_SCAN_CHARS:
             s = obj.strip()
             if s and s[0] in ("{", "[", '"') and "\\" in s:
-                nested, _ = _scan_json_blob(s, raw_scan, depth + 1)
+                nested, _ = _scan_json_blob(s, raw_scan, depth + 1, cdepth + 1)
                 return nested
         return None
     if isinstance(obj, dict):
+        if cdepth >= _MAX_JSON_CONTAINER_DEPTH:
+            return "json_depth_exceeded"
         for k, v in obj.items():
-            pat = _scan_json_strings(k, raw_scan, depth + 1) or _scan_json_strings(v, raw_scan, depth + 1)
+            pat = _scan_json_strings(k, raw_scan, depth, cdepth + 1) or _scan_json_strings(v, raw_scan, depth, cdepth + 1)
             if pat is not None:
                 return pat
     elif isinstance(obj, list):
+        if cdepth >= _MAX_JSON_CONTAINER_DEPTH:
+            return "json_depth_exceeded"
         for item in obj:
-            pat = _scan_json_strings(item, raw_scan, depth + 1)
+            pat = _scan_json_strings(item, raw_scan, depth, cdepth + 1)
             if pat is not None:
                 return pat
     return None
 
 
+class _DupKeyError(Exception):
+    pass
+
+
+def _no_dup_pairs(pairs: list[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise _DupKeyError
+        out[k] = v
+    return out
+
+
+_JSON_DECODER = json.JSONDecoder(object_pairs_hook=_no_dup_pairs)
+
+
 def _scan_json_blob(
-    blob: str, raw_scan: Callable[[str], Optional[str]], depth: int = 0
+    blob: str, raw_scan: Callable[[str], Optional[str]], depth: int = 0, cdepth: int = 0
 ) -> Tuple[Optional[str], bool]:
     """Parse one JSON value and scan its decoded strings (including nested JSON strings within shared depth)."""
-    if depth > _MAX_JSON_SCAN_DEPTH:
-        return None, False
     try:
-        parsed = json.loads(blob)
-        canonical = json.dumps(parsed, ensure_ascii=False)
+        parsed = _JSON_DECODER.decode(blob)
+    except _DupKeyError:
+        return "json_duplicate_key", True
     except RecursionError:
         return "json_depth_exceeded", True
     except (ValueError, TypeError):
         return None, False
-    return raw_scan(canonical) or _scan_json_strings(parsed, raw_scan, depth), True
-
-
-_JSON_DECODER = json.JSONDecoder()
+    if depth > _MAX_JSON_SCAN_DEPTH or cdepth > _MAX_JSON_CONTAINER_DEPTH:
+        return "json_depth_exceeded", True
+    try:
+        canonical = json.dumps(parsed, ensure_ascii=False)
+    except RecursionError:
+        return "json_depth_exceeded", True
+    except (ValueError, TypeError):
+        canonical = ""
+    return (raw_scan(canonical) if canonical else None) or _scan_json_strings(parsed, raw_scan, depth, cdepth), True
 
 
 def _scan_line_json(line: str, raw_scan: Callable[[str], Optional[str]]) -> Optional[str]:
@@ -346,19 +371,30 @@ def _scan_line_json(line: str, raw_scan: Callable[[str], Optional[str]]) -> Opti
         idx_obj = ls.find("{", pos)
         idx_arr = ls.find("[", pos)
         if idx_obj < 0 and idx_arr < 0:
-            break
+            return None
         idx = idx_obj if (idx_arr < 0 or (0 <= idx_obj < idx_arr)) else idx_arr
         try:
             parsed, end = _JSON_DECODER.raw_decode(ls, idx)
+        except _DupKeyError:
+            return "json_duplicate_key"
         except RecursionError:
             return "json_depth_exceeded"
         except (ValueError, TypeError):
             pos = idx + 1
             continue
-        pat = raw_scan(json.dumps(parsed, ensure_ascii=False)) or _scan_json_strings(parsed, raw_scan, 0)
+        try:
+            canonical = json.dumps(parsed, ensure_ascii=False)
+        except RecursionError:
+            return "json_depth_exceeded"
+        except (ValueError, TypeError):
+            canonical = ""
+        pat = (raw_scan(canonical) if canonical else None) or _scan_json_strings(parsed, raw_scan, 0, 0)
         if pat is not None:
             return pat
         pos = max(end, idx + 1)
+    rem = ls[pos:]
+    if ("{" in rem or "[" in rem) and ('\\"' in rem or "\\u" in rem):
+        return "json_scan_limit_exceeded"
     return None
 
 

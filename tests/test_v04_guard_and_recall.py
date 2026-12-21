@@ -1497,6 +1497,26 @@ def test_round1_judges_security_and_edge_regressions(tmp_path):
     assert find_secret(esc_key_json) == "secret_assignment"
     deep_json = ('[' * 3000) + '"\\n"' + (']' * 3000)
     assert find_secret(deep_json) == "json_depth_exceeded"
+    # Cross-Python deterministic container-depth (128 ok / 129 blocked) & nested JSON-string depth (6 ok / 7 blocked)
+    assert find_secret(('[' * 128) + '"\\n"' + (']' * 128)) is None
+    assert find_secret(('[' * 129) + '"\\n"' + (']' * 129)) == "json_depth_exceeded"
+    assert find_secret('INFO ' + ('[' * 200) + '"\\n"' + (']' * 200)) == "json_depth_exceeded"
+    nested_10_clean = ('{"a":' * 10) + '"line1\\nline2"' + ('}' * 10)
+    assert find_secret(nested_10_clean) is None
+    nested_10_secret = ('{"a":' * 10) + json.dumps('{"\\u0070assword": "Demo9876"}') + ('}' * 10)
+    assert find_secret(nested_10_secret) == "secret_assignment"
+    s6_nonjson = "[INFO] C:\\Users"
+    for _ in range(7):
+        s6_nonjson = json.dumps(s6_nonjson)
+    assert find_secret(s6_nonjson) is None
+    s7_valid = '{"k":"v\\n"}'
+    for _ in range(7):
+        s7_valid = json.dumps(s7_valid)
+    assert find_secret(s7_valid) == "json_depth_exceeded"
+    # Astra control MED-1 & MED-2: duplicate JSON keys fail-closed; scan budget exhaustion with remaining escaped JSON
+    assert find_secret('{"\\u0070assword": "Demo9876", "password": ""}') == "json_duplicate_key"
+    assert find_secret('INFO { { { { {"\\u0070assword": "Demo9876"}') == "json_scan_limit_exceeded"
+    assert find_secret('INFO [0] [1] [2] [3] [4] "line1\\nline2"') is None
 
     # Astra C2: commit_note scans raw_summary independently even when title is non-empty
     with MemorySession(tmp_path / "r6_all", session_id="s-r6") as sR6:
