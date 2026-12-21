@@ -1517,6 +1517,9 @@ def test_round1_judges_security_and_edge_regressions(tmp_path):
     assert find_secret('{"\\u0070assword": "Demo9876", "password": ""}') == "json_duplicate_key"
     assert find_secret('INFO { { { { {"\\u0070assword": "Demo9876"}') == "json_scan_limit_exceeded"
     assert find_secret('INFO [0] [1] [2] [3] [4] "line1\\nline2"') is None
+    assert find_secret(r'INFO [0] [1] [2] [3] [worker] C:\users\alice') is None
+    assert find_secret(json.dumps(('[' * 128) + '"\\n"' + (']' * 128))) is None
+    assert find_secret(json.dumps(('[' * 129) + '"\\n"' + (']' * 129))) == "json_depth_exceeded"
 
     # Astra C2: commit_note scans raw_summary independently even when title is non-empty
     with MemorySession(tmp_path / "r6_all", session_id="s-r6") as sR6:

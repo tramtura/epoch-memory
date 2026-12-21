@@ -294,7 +294,7 @@ def _scan_json_strings(
         if len(obj) <= _MAX_JSON_SCAN_CHARS:
             s = obj.strip()
             if s and s[0] in ("{", "[", '"') and "\\" in s:
-                nested, _ = _scan_json_blob(s, raw_scan, depth + 1, cdepth + 1)
+                nested, _ = _scan_json_blob(s, raw_scan, depth + 1, cdepth)
                 return nested
         return None
     if isinstance(obj, dict):
@@ -393,7 +393,7 @@ def _scan_line_json(line: str, raw_scan: Callable[[str], Optional[str]]) -> Opti
             return pat
         pos = max(end, idx + 1)
     rem = ls[pos:]
-    if ("{" in rem or "[" in rem) and ('\\"' in rem or "\\u" in rem):
+    if ("{" in rem or "[" in rem) and '"' in rem and ('\\"' in rem or "\\u" in rem):
         return "json_scan_limit_exceeded"
     return None
 
