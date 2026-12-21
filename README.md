@@ -44,8 +44,16 @@ Most AI agent memory and context-management stacks suffer from three structural 
 
 | Harness Type | Active Layers | Examples |
 |---|---|---|
-| **Open harnesses** (can rewrite `messages[]` before each LLM call) | **Full stack:** `HippoGraph L4` + `Epoch-ReFold L3/L5` (`C-NNN` cards, Tier-2 bridge) | **Hermes**, **OpenCode**, custom Python / LangGraph / OpenAI / Anthropic loops (`MemorySession`) |
-| **Closed harnesses** (host owns context compaction internally) | **`HippoGraph L4` only** via MCP (`--no-context-tools`) + lifecycle hooks | **Claude Code**, **Codex CLI**, **Cline**, **Roo Code** |
+| **Open harnesses** (can rewrite `messages[]` before each LLM call) | **Full stack:** `HippoGraph L4` + `Epoch-ReFold L3/L5` (`C-NNN` cards, Tier-2 bridge) | **Hermes** (built-in plugins), **OpenCode 1.x** (V1 plugin), custom Python / LangGraph / OpenAI / Anthropic loops (`MemorySession`) |
+| **MCP + Hooks / Desktop hosts** (host manages context compaction internally) | **`HippoGraph L4` only** via native MCP (`--no-context-tools`) + optional lifecycle hooks | **OpenCode V2 / OpenCode Desktop** (native MCP), **Claude Code** (MCP + hooks), **Codex CLI**, **Cline**, **Roo Code**, standalone **Hermes** MCP |
+
+| Capability | MCP Only (e.g. OpenCode V2/Desktop) | MCP + Compatible Hooks (e.g. Claude Code) | OpenCode 1.x (V1 Plugin) | Python `MemorySession` |
+|---|:---:|:---:|:---:|:---:|
+| `hippo_search` / `hippo_read` / `hippo_remember` / `hippo_supersede` | Yes | Yes | Yes | Yes |
+| Automatic Start-of-Session Push | No *(available via MCP resource)* | Yes | Yes | Yes |
+| Automatic per-turn `prefetch` & `turn-complete` tick | No | Yes | Yes | Yes |
+| Automatic Tier-1 dead-tool eviction (`C-NNN` cards) | No | No | Yes | Yes |
+| Tier-2 `[EPOCH BRIDGE]` folding | No | No | Host compaction + L5/L3 summary | Yes |
 
 ---
 
@@ -151,14 +159,34 @@ python benchmarks/bench_local.py
 
 ## Quickstart
 
-### Install
+### Install (Python 3.10+, isolated `.venv` — works on PEP 668 systems without touching system Python)
+
+**Windows (PowerShell):**
+
+```powershell
+git clone https://github.com/tramtura/epoch-memory.git
+cd epoch-memory
+py -3 -m venv .venv          # or: python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install .
+# Verify CLI entrypoints (no activation needed):
+.\.venv\Scripts\epoch-memory-mcp.exe --help
+.\.venv\Scripts\epoch-memory-hook.exe --help
+```
+
+**macOS / Linux:**
 
 ```bash
 git clone https://github.com/tramtura/epoch-memory.git
 cd epoch-memory
-pip install -e .
-# Optional: pip install -e ".[fast-dense]" for numpy-accelerated cosine scoring
+python3 -m venv .venv         # on Debian/Ubuntu you may need: sudo apt install python3-venv
+.venv/bin/python -m pip install .
+# Optional: .venv/bin/python -m pip install ".[fast-dense]" for numpy-accelerated cosine scoring
+# Verify CLI entrypoints (no activation needed):
+.venv/bin/epoch-memory-mcp --help
+.venv/bin/epoch-memory-hook --help
 ```
+
+*(For development / running tests, use `pip install -e ".[dev]"` inside `.venv`.)*
 
 ### 1. Any Open Python Harness (OpenAI / SGLang / vLLM / LangGraph / Anthropic Tools)
 
@@ -182,9 +210,74 @@ with MemorySession("~/.epoch-memory/my-agent", session_id="s1", context_length=2
     mem.on_turn_complete(assistant_reply, interactive=True)
 ```
 
-### 2. OpenCode Native Plugin (`@opencode-ai/plugin`)
+### 2. OpenCode Desktop & CLI (Windows, macOS, Linux)
 
-Add to `~/.config/opencode/opencode.json` (see [adapters/configs/opencode.json](adapters/configs/opencode.json)):
+OpenCode Desktop and CLI both read the global XDG config file (not `%APPDATA%` on Windows; `$XDG_CONFIG_HOME/opencode/opencode.json` if overridden):
+- **Windows:** `%USERPROFILE%\.config\opencode\opencode.json`
+- **macOS / Linux:** `~/.config/opencode/opencode.json`
+
+#### OpenCode V2 / OpenCode Desktop (Recommended — Native MCP)
+
+> **Important:** OpenCode V2 does **not** run V1 `@opencode-ai/plugin` implementations (`adapters/opencode` targets OpenCode 1.x). For OpenCode V2 and OpenCode Desktop, connect `epoch-memory` as a native local MCP server — zero Node.js dependencies, works identically on Windows, macOS, and Linux, and does not rely on GUI `PATH` inheritance when you pass the absolute `.venv` executable path.
+
+Merge the `mcp` section into your existing `opencode.json` (see [adapters/configs/opencode.json](adapters/configs/opencode.json); replace paths with your actual absolute paths, keep `"codemode": false` so memory tools stay directly visible to the model, and restart OpenCode Desktop):
+
+**Windows (`%USERPROFILE%\.config\opencode\opencode.json`):**
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "epoch-memory": {
+        "type": "local",
+        "command": [
+          "C:/Users/Alice/epoch-memory/.venv/Scripts/epoch-memory-mcp.exe",
+          "--data-dir",
+          "C:/Users/Alice/.epoch-memory/opencode",
+          "--no-context-tools"
+        ],
+        "codemode": false
+      }
+    }
+  }
+}
+```
+
+**macOS / Linux (`~/.config/opencode/opencode.json`):**
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "epoch-memory": {
+        "type": "local",
+        "command": [
+          "/home/alice/epoch-memory/.venv/bin/epoch-memory-mcp",
+          "--data-dir",
+          "/home/alice/.epoch-memory/opencode",
+          "--no-context-tools"
+        ],
+        "codemode": false
+      }
+    }
+  }
+}
+```
+
+Add [SKILL.md](SKILL.md) to your OpenCode instructions/skills so the agent proactively calls `hippo_search`, `hippo_read`, `hippo_remember`, and `hippo_supersede`. Do not enable both the MCP server and the legacy V1 plugin at the same time (tools would collide).
+
+#### OpenCode 1.x Legacy Native Plugin (V1 — `@opencode-ai/plugin`)
+
+Only for **OpenCode 1.x** (provides Tier-1 tool pruning + Start-of-Session Push + per-turn prefetch; **does not load in OpenCode V2**):
+
+```bash
+cd adapters/opencode
+npm install   # installs @opencode-ai/plugin peer dependency if not provided by host
+```
+
+Then add to your OpenCode 1.x `opencode.json` (on Windows use `file:///C:/Users/Alice/epoch-memory/adapters/opencode`):
 
 ```json
 {
@@ -194,28 +287,30 @@ Add to `~/.config/opencode/opencode.json` (see [adapters/configs/opencode.json](
 }
 ```
 
-### 3. Any MCP + Hooks Harness (Codex CLI, Claude Code, Cline, Roo Code, etc.)
+The V1 adapter auto-detects `.venv` inside the repository, then system Python 3.10+ (`python` → `py -3` → `python3` on Windows; `python3` → `python` on macOS/Linux) with `windowsHide: true`, and raises a clear startup error if no Python 3.10+ is found (override via `EPOCH_MEMORY_PYTHON` or `options.pythonBin`).
 
-Start the zero-dependency MCP server (JSON-RPC 2.0 over stdio):
+### 3. MCP + Lifecycle Hooks (Claude Code, Codex CLI, Cline, Roo Code)
+
+Start the zero-dependency MCP server using the absolute `.venv` binary (GUI apps do not inherit an activated virtualenv `PATH`):
 
 ```bash
-epoch-memory-mcp --data-dir ~/.epoch-memory/default
+/path/to/epoch-memory/.venv/bin/epoch-memory-mcp --data-dir /path/to/home/.epoch-memory/default --no-context-tools
 ```
 
-Wire lifecycle hooks (see [adapters/configs/mcp_and_hooks.json](adapters/configs/mcp_and_hooks.json)):
+[adapters/configs/mcp_and_hooks.json](adapters/configs/mcp_and_hooks.json) is a ready-to-adapt example for **Claude Code** (`mcpServers` + `SessionStart` / `UserPromptSubmit` / `Stop` hooks with `--claude-code`). Other MCP clients (Codex CLI, Cline, Roo Code) use their own config schemas and hook events — use the same `--data-dir` across MCP and hooks if you wire both:
 
 ```bash
-epoch-memory-hook session-start --data-dir ~/.epoch-memory/default
-epoch-memory-hook prefetch --data-dir ~/.epoch-memory/default --query "..."
-epoch-memory-hook turn-complete --data-dir ~/.epoch-memory/default --text "..."
-epoch-memory-hook status --data-dir ~/.epoch-memory/default
+/path/to/epoch-memory/.venv/bin/epoch-memory-hook session-start --data-dir /path/to/home/.epoch-memory/default
+/path/to/epoch-memory/.venv/bin/epoch-memory-hook prefetch --data-dir /path/to/home/.epoch-memory/default --query "..."
+/path/to/epoch-memory/.venv/bin/epoch-memory-hook turn-complete --data-dir /path/to/home/.epoch-memory/default --text "..."
+/path/to/epoch-memory/.venv/bin/epoch-memory-hook status --data-dir /path/to/home/.epoch-memory/default
 ```
 
 Add [SKILL.md](SKILL.md) to your harness skills/instructions for autonomous write/supersede discipline. *(Note: in Claude Code, the `Stop` hook does not include assistant reply text, so `turn-complete --claude-code` advances the event clock safely without penalizing prefetched facts.)*
 
 ### 4. Hermes Agent
 
-See [adapters/configs/hermes.config.yaml](adapters/configs/hermes.config.yaml) for the ready-to-use standalone MCP integration snippet.
+See [adapters/configs/hermes.config.yaml](adapters/configs/hermes.config.yaml) for the standalone MCP snippet (install into `.venv` first and set absolute paths; standalone MCP exposes HippoGraph L4 tools alongside Hermes and does not automatically replace Hermes's built-in memory provider).
 
 ---
 

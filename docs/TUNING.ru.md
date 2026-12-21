@@ -81,9 +81,9 @@
 - `EPOCH_MEMORY_DEFAULT_TRUST` — политика доверия по умолчанию (`confirmed` или `provisional`).
 - `EPOCH_MEMORY_RECALL_LOG` — `1` для включения кольцевого журнала `recall_log` в SQLite.
 - `EPOCH_MEMORY_READ_ONLY` — `1` для режима только чтения (`mcp_server.py`, `hooks_cli.py`, OpenCode).
-- `EPOCH_MEMORY_PYTHON` — путь к интерпретатору Python для плагина OpenCode (по умолчанию `python3`).
+- `EPOCH_MEMORY_PYTHON` — явный путь к Python 3.10+ для плагина OpenCode 1.x (V1) (по умолчанию: автопоиск `.venv` в репозитории, затем `python`/`py -3`/`python3` на Windows или `python3`/`python` на macOS/Linux).
 
-Опции плагина OpenCode (`adapters/opencode/index.js`): `pythonBin`, `dataDir`, `embedUrl`, `embedModel`, `embedApiKey`, `guardUrl`, `guardModel`, `guardApiKey`, `defaultTrust`, `recallLog`, `readOnly`, `pruneMinChars` (`1200`), `protectedUserTurns` (`2`), `minReclaimTokens` (`20000`).
+Опции плагина OpenCode 1.x (V1) (`adapters/opencode/index.js`; для OpenCode V2 / Desktop используйте нативный MCP из `adapters/configs/opencode.json`): `pythonBin`, `dataDir`, `embedUrl`, `embedModel`, `embedApiKey`, `guardUrl`, `guardModel`, `guardApiKey`, `defaultTrust`, `recallLog`, `readOnly`, `pruneMinChars` (`1200`), `protectedUserTurns` (`2`), `minReclaimTokens` (`20000`).
 
 > **Согласованность с Tier-2 компрессором харнеса:** если в харнесе подключён вспомогательный LLM-компрессор, держите `auxiliary.compression.context_length >= hard_ceiling_tokens` и проверяйте `EpochRefoldContextEngine.get_status()["effective_hard_ceiling"]` / `config_warnings`, чтобы потолок не поджимался молча вниз.
 

@@ -1,10 +1,10 @@
 {
   "mcpServers": {
     "epoch-memory": {
-      "command": "epoch-memory-mcp",
+      "command": "/path/to/epoch-memory/.venv/bin/epoch-memory-mcp",
       "args": [
         "--data-dir",
-        "~/.epoch-memory/default",
+        "/path/to/home/.epoch-memory/default",
         "--no-context-tools"
       ]
     }
@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "epoch-memory-hook session-start --claude-code --data-dir ~/.epoch-memory/default"
+            "command": "\"/path/to/epoch-memory/.venv/bin/epoch-memory-hook\" session-start --claude-code --data-dir \"/path/to/home/.epoch-memory/default\""
           }
         ]
       }
@@ -27,7 +27,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "epoch-memory-hook prefetch --claude-code --data-dir ~/.epoch-memory/default"
+            "command": "\"/path/to/epoch-memory/.venv/bin/epoch-memory-hook\" prefetch --claude-code --data-dir \"/path/to/home/.epoch-memory/default\""
           }
         ]
       }
@@ -38,7 +38,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "epoch-memory-hook turn-complete --claude-code --data-dir ~/.epoch-memory/default"
+            "command": "\"/path/to/epoch-memory/.venv/bin/epoch-memory-hook\" turn-complete --claude-code --data-dir \"/path/to/home/.epoch-memory/default\""
           }
         ]
       }

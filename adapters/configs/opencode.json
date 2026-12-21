@@ -1,5 +1,17 @@
 {
-  "plugin": [
-    "file:///path/to/epoch-memory/adapters/opencode"
-  ]
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "epoch-memory": {
+        "type": "local",
+        "command": [
+          "/path/to/epoch-memory/.venv/bin/epoch-memory-mcp",
+          "--data-dir",
+          "/path/to/home/.epoch-memory/opencode",
+          "--no-context-tools"
+        ],
+        "codemode": false
+      }
+    }
+  }
 }

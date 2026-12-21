@@ -81,9 +81,9 @@ Pass via `ResilientEmbedder(...)` directly or through `MemorySession(..., embed_
 - `EPOCH_MEMORY_DEFAULT_TRUST` — default trust level (`confirmed` or `provisional`).
 - `EPOCH_MEMORY_RECALL_LOG` — set to `1` to enable ring-buffered `recall_log` telemetry in SQLite.
 - `EPOCH_MEMORY_READ_ONLY` — set to `1` to disable writes (`mcp_server.py`, `hooks_cli.py`, OpenCode).
-- `EPOCH_MEMORY_PYTHON` — Python executable path for the OpenCode plugin (default: `python3`).
+- `EPOCH_MEMORY_PYTHON` — Python 3.10+ executable path override for the legacy OpenCode 1.x (V1) plugin (default: auto-detect repo `.venv`, then `python`/`py -3`/`python3` on Windows or `python3`/`python` on macOS/Linux).
 
-OpenCode plugin options (`adapters/opencode/index.js`): `pythonBin`, `dataDir`, `embedUrl`, `embedModel`, `embedApiKey`, `guardUrl`, `guardModel`, `guardApiKey`, `defaultTrust`, `recallLog`, `readOnly`, `pruneMinChars` (`1200`), `protectedUserTurns` (`2`), `minReclaimTokens` (`20000`).
+OpenCode 1.x (V1) plugin options (`adapters/opencode/index.js`; for OpenCode V2 / Desktop use native MCP in `adapters/configs/opencode.json`): `pythonBin`, `dataDir`, `embedUrl`, `embedModel`, `embedApiKey`, `guardUrl`, `guardModel`, `guardApiKey`, `defaultTrust`, `recallLog`, `readOnly`, `pruneMinChars` (`1200`), `protectedUserTurns` (`2`), `minReclaimTokens` (`20000`).
 
 > **Note on harness Tier-2 compressor alignment:** If your harness runs an auxiliary LLM compressor alongside `Epoch-ReFold`, keep `auxiliary.compression.context_length >= hard_ceiling_tokens` (and verify `EpochRefoldContextEngine.get_status()["effective_hard_ceiling"]` / `config_warnings`), so the ceiling is not silently clamped downward.
 

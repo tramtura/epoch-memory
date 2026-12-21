@@ -44,8 +44,16 @@
 
 | Тип харнеса | Активные уровни | Примеры |
 |---|---|---|
-| **Открытые харнесы** (дают переписывать `messages[]` перед вызовом LLM) | **Полный стек:** `HippoGraph L4` + `Epoch-ReFold L3/L5` (карточки `C-NNN`, мост Tier-2) | **Hermes**, **OpenCode**, свой Python / LangGraph / OpenAI / Anthropic цикл (`MemorySession`) |
-| **Закрытые харнесы** (сами управляют сжатием контекста внутри) | **Только долгая память `HippoGraph L4`** через MCP (`--no-context-tools`) + хуки | **Claude Code**, **Codex CLI**, **Cline**, **Roo Code** |
+| **Открытые харнесы** (дают переписывать `messages[]` перед вызовом LLM) | **Полный стек:** `HippoGraph L4` + `Epoch-ReFold L3/L5` (карточки `C-NNN`, мост Tier-2) | **Hermes** (встроенные плагины), **OpenCode 1.x** (V1-плагин), свой Python / LangGraph / OpenAI / Anthropic цикл (`MemorySession`) |
+| **MCP + хуки / Desktop-хосты** (хост сам управляет сжатием контекста) | **Только долгая память `HippoGraph L4`** через нативный MCP (`--no-context-tools`) + опциональные хуки | **OpenCode V2 / OpenCode Desktop** (нативный MCP), **Claude Code** (MCP + хуки), **Codex CLI**, **Cline**, **Roo Code**, автономный MCP для **Hermes** |
+
+| Возможность | Только MCP (OpenCode V2/Desktop) | MCP + совместимые хуки (Claude Code) | OpenCode 1.x (V1-плагин) | Python `MemorySession` |
+|---|:---:|:---:|:---:|:---:|
+| `hippo_search` / `hippo_read` / `hippo_remember` / `hippo_supersede` | Да | Да | Да | Да |
+| Автоматический Start-of-Session Push | Нет *(доступен как MCP-ресурс)* | Да | Да | Да |
+| Автоматический `prefetch` и тик `turn-complete` на каждом ходе | Нет | Да | Да | Да |
+| Автоматическая выгрузка tool-логов Tier 1 (карточки `C-NNN`) | Нет | Нет | Да | Да |
+| Свёртка эпохи Tier 2 (`[EPOCH BRIDGE]`) | Нет | Нет | Сжатие хоста + сводка L5/L3 | Да |
 
 ---
 
@@ -151,14 +159,34 @@ python benchmarks/bench_local.py
 
 ## Быстрый старт
 
-### Установка
+### Установка (Python 3.10+, изолированный `.venv` — работает на системах с PEP 668 без правки системного Python)
+
+**Windows (PowerShell):**
+
+```powershell
+git clone https://github.com/tramtura/epoch-memory.git
+cd epoch-memory
+py -3 -m venv .venv          # или: python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install .
+# Проверка CLI (активировать venv не нужно):
+.\.venv\Scripts\epoch-memory-mcp.exe --help
+.\.venv\Scripts\epoch-memory-hook.exe --help
+```
+
+**macOS / Linux:**
 
 ```bash
 git clone https://github.com/tramtura/epoch-memory.git
 cd epoch-memory
-pip install -e .
-# Опционально: pip install -e ".[fast-dense]" для ускорения косинусного поиска через numpy
+python3 -m venv .venv         # на Debian/Ubuntu может понадобиться: sudo apt install python3-venv
+.venv/bin/python -m pip install .
+# Опционально: .venv/bin/python -m pip install ".[fast-dense]" для ускорения косинусного поиска через numpy
+# Проверка CLI (активировать venv не нужно):
+.venv/bin/epoch-memory-mcp --help
+.venv/bin/epoch-memory-hook --help
 ```
+
+*(Для разработки и запуска тестов используйте `pip install -e ".[dev]"` внутри `.venv`.)*
 
 ### 1. Любой открытый Python-харнес (OpenAI / SGLang / vLLM / LangGraph / Anthropic Tools)
 
@@ -182,9 +210,74 @@ with MemorySession("~/.epoch-memory/my-agent", session_id="s1", context_length=2
     mem.on_turn_complete(assistant_reply, interactive=True)
 ```
 
-### 2. Нативный плагин для OpenCode (`@opencode-ai/plugin`)
+### 2. OpenCode Desktop и CLI (Windows, macOS, Linux)
 
-Добавьте в `~/.config/opencode/opencode.json` (пример в [adapters/configs/opencode.json](adapters/configs/opencode.json)):
+И OpenCode Desktop, и OpenCode CLI используют единый глобальный XDG-путь к конфигу (на Windows это **не** `%APPDATA%`; если задана `XDG_CONFIG_HOME`, используется `$XDG_CONFIG_HOME/opencode/opencode.json`):
+- **Windows:** `%USERPROFILE%\.config\opencode\opencode.json`
+- **macOS / Linux:** `~/.config/opencode/opencode.json`
+
+#### OpenCode V2 / OpenCode Desktop (рекомендуемый способ — нативный MCP)
+
+> **Важно:** OpenCode V2 **не запускает** V1-плагины на `@opencode-ai/plugin` (`adapters/opencode` рассчитан на OpenCode 1.x). Для OpenCode V2 и OpenCode Desktop подключайте `epoch-memory` как нативный локальный MCP-сервер — без зависимостей Node.js, одинаково на Windows, macOS и Linux и без зависимости от `PATH` в GUI (через полный путь к файлу в `.venv`).
+
+Объедините секцию `mcp` с вашим существующим `opencode.json` (пример в [adapters/configs/opencode.json](adapters/configs/opencode.json); подставьте реальные абсолютные пути, обязательно оставьте `"codemode": false`, чтобы инструменты памяти были видны модели напрямую, и перезапустите OpenCode Desktop):
+
+**Windows (`%USERPROFILE%\.config\opencode\opencode.json`):**
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "epoch-memory": {
+        "type": "local",
+        "command": [
+          "C:/Users/Alice/epoch-memory/.venv/Scripts/epoch-memory-mcp.exe",
+          "--data-dir",
+          "C:/Users/Alice/.epoch-memory/opencode",
+          "--no-context-tools"
+        ],
+        "codemode": false
+      }
+    }
+  }
+}
+```
+
+**macOS / Linux (`~/.config/opencode/opencode.json`):**
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "epoch-memory": {
+        "type": "local",
+        "command": [
+          "/home/alice/epoch-memory/.venv/bin/epoch-memory-mcp",
+          "--data-dir",
+          "/home/alice/.epoch-memory/opencode",
+          "--no-context-tools"
+        ],
+        "codemode": false
+      }
+    }
+  }
+}
+```
+
+Добавьте [SKILL.md](SKILL.md) в инструкции/скиллы OpenCode, чтобы агент сам дисциплинированно вызывал `hippo_search`, `hippo_read`, `hippo_remember` и `hippo_supersede`. Не включайте одновременно MCP-сервер и старый V1-плагин (имена инструментов задублируются).
+
+#### OpenCode 1.x — устаревший нативный плагин (V1, `@opencode-ai/plugin`)
+
+Только для **OpenCode 1.x** (даёт Tier-1 выгрузку tool-логов + Start-of-Session Push + авто-prefetch; **в OpenCode V2 не работает**):
+
+```bash
+cd adapters/opencode
+npm install   # ставит peer-зависимость @opencode-ai/plugin, если хост её не предоставляет
+```
+
+Затем добавьте в `opencode.json` OpenCode 1.x (на Windows: `file:///C:/Users/Alice/epoch-memory/adapters/opencode`):
 
 ```json
 {
@@ -194,28 +287,30 @@ with MemorySession("~/.epoch-memory/my-agent", session_id="s1", context_length=2
 }
 ```
 
-### 3. Любой харнес с MCP + Hooks (Codex CLI, Claude Code, Cline, Roo Code и др.)
+V1-адаптер автоматически ищет `.venv` внутри репозитория, затем системный Python 3.10+ (`python` → `py -3` → `python3` на Windows; `python3` → `python` на macOS/Linux) с `windowsHide: true` и выдаёт явную ошибку при старте, если Python 3.10+ не найден (переопределение через `EPOCH_MEMORY_PYTHON` или `options.pythonBin`).
 
-Запуск zero-dependency MCP-сервера (JSON-RPC 2.0 over stdio):
+### 3. MCP + хуки жизненного цикла (Claude Code, Codex CLI, Cline, Roo Code)
+
+Запускайте zero-dependency MCP-сервер по абсолютному пути из `.venv` (GUI-приложения не наследуют `PATH` активированного `venv`):
 
 ```bash
-epoch-memory-mcp --data-dir ~/.epoch-memory/default
+/path/to/epoch-memory/.venv/bin/epoch-memory-mcp --data-dir /path/to/home/.epoch-memory/default --no-context-tools
 ```
 
-Хуки жизненного цикла (пример в [adapters/configs/mcp_and_hooks.json](adapters/configs/mcp_and_hooks.json)):
+Файл [adapters/configs/mcp_and_hooks.json](adapters/configs/mcp_and_hooks.json) — готовый пример под схему **Claude Code** (`mcpServers` + хуки `SessionStart` / `UserPromptSubmit` / `Stop` с флагом `--claude-code`). Другие MCP-клиенты (Codex CLI, Cline, Roo Code) используют собственные форматы конфигов и хуков; если подключаете и MCP, и хуки — указывайте одинаковый `--data-dir`:
 
 ```bash
-epoch-memory-hook session-start --data-dir ~/.epoch-memory/default
-epoch-memory-hook prefetch --data-dir ~/.epoch-memory/default --query "..."
-epoch-memory-hook turn-complete --data-dir ~/.epoch-memory/default --text "..."
-epoch-memory-hook status --data-dir ~/.epoch-memory/default
+/path/to/epoch-memory/.venv/bin/epoch-memory-hook session-start --data-dir /path/to/home/.epoch-memory/default
+/path/to/epoch-memory/.venv/bin/epoch-memory-hook prefetch --data-dir /path/to/home/.epoch-memory/default --query "..."
+/path/to/epoch-memory/.venv/bin/epoch-memory-hook turn-complete --data-dir /path/to/home/.epoch-memory/default --text "..."
+/path/to/epoch-memory/.venv/bin/epoch-memory-hook status --data-dir /path/to/home/.epoch-memory/default
 ```
 
 Для дисциплины записи и поиска подключите [SKILL.md](SKILL.md). *(Примечание: в Claude Code хук `Stop` не передаёт текст ответа ассистента, поэтому `turn-complete --claude-code` безопасно двигает счётчик ходов без штрафования подтянутых фактов.)*
 
 ### 4. Hermes Agent
 
-Готовый пример конфигурации — в [adapters/configs/hermes.config.yaml](adapters/configs/hermes.config.yaml).
+Готовый пример автономного MCP-подключения — в [adapters/configs/hermes.config.yaml](adapters/configs/hermes.config.yaml) (сначала установите пакет в `.venv` и укажите абсолютные пути; автономный MCP даёт инструменты `HippoGraph L4` рядом с Hermes и не заменяет встроенную память Hermes автоматически).
 
 ---
 

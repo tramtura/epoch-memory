@@ -55,9 +55,51 @@ function expandHome(p) {
   return s;
 }
 
+function probePython(bin, preArgs = []) {
+  try {
+    execFileSync(bin, [...preArgs, "-c", "import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)"], {
+      windowsHide: true,
+      timeout: 5000,
+      stdio: "ignore",
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolvePythonCmd(options = {}) {
+  const explicit = String(options.pythonBin || process.env.EPOCH_MEMORY_PYTHON || "").trim();
+  if (explicit) {
+    if (probePython(explicit)) return { bin: explicit, args: [] };
+    throw new Error(
+      `epoch-memory: configured Python "${explicit}" (pythonBin / EPOCH_MEMORY_PYTHON) is unavailable or older than Python 3.10.`,
+    );
+  }
+  const isWin = process.platform === "win32";
+  const venvPython = isWin
+    ? path.join(REPO_ROOT, ".venv", "Scripts", "python.exe")
+    : path.join(REPO_ROOT, ".venv", "bin", "python");
+  const candidates = [];
+  if (fs.existsSync(venvPython)) candidates.push({ bin: venvPython, args: [] });
+  if (isWin) {
+    candidates.push({ bin: "python", args: [] }, { bin: "py", args: ["-3"] }, { bin: "python3", args: [] });
+  } else {
+    candidates.push({ bin: "python3", args: [] }, { bin: "python", args: [] });
+  }
+  for (const cand of candidates) {
+    if (probePython(cand.bin, cand.args)) return cand;
+  }
+  throw new Error(
+    "epoch-memory: Python 3.10+ not found. Create a .venv in the epoch-memory repo or set EPOCH_MEMORY_PYTHON / options.pythonBin.",
+  );
+}
+
 function resolveOptions(options = {}) {
+  const py = resolvePythonCmd(options);
   return {
-    pythonBin: String(options.pythonBin || process.env.EPOCH_MEMORY_PYTHON || "python3"),
+    pythonBin: py.bin,
+    pythonArgs: py.args,
     dataDir: path.resolve(expandHome(
       options.dataDir ||
         process.env.EPOCH_MEMORY_HOME ||
@@ -80,6 +122,7 @@ function resolveOptions(options = {}) {
 
 function callHook(cfg, command, sessionId, payload = {}) {
   const args = [
+    ...(cfg.pythonArgs || []),
     "-m",
     "epoch_memory.hooks_cli",
     command,
@@ -112,6 +155,7 @@ function callHook(cfg, command, sessionId, payload = {}) {
       cwd: REPO_ROOT,
       input: JSON.stringify(payload),
       encoding: "utf-8",
+      windowsHide: true,
       timeout: command === "session-end" ? 60000 : 15000,
       maxBuffer: MAX_IPC_BYTES,
       env,
