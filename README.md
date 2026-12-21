@@ -110,27 +110,35 @@ Every threshold is configurable for small (`32K–64K`) or large (`200K–512K`)
 
 Full methodology, baseline comparisons, per-model telemetry, recall audit, and API cost analysis are published in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
 
-### 4-Model Long-Horizon Stress Test (Same 8-Stage Continuous Session)
+### 10-Model Long-Horizon Stress Test (7 Families, Same 8-Stage Continuous Session)
 Each model ran **one continuous multi-project session** (`5` engineering tasks + `3` memory recall exams, `0` restarts, `0` subagents, `0` LLM calls inside `Epoch-ReFold` Tier-2):
 - **`T3` (`0–100`)** — blind bug/security audit of a `599 KB` (`8,125`-line) codebase (finding `9` hidden defects without falling for traps).
 - **`T4` (`0–100`)** — audit of a `268 KB` architecture spec (citation anchors, themes, verdict calibration).
 - **`T5` (`0–100`)** — writing an offline Rust P2P NAT crate from scratch at Stage 6 (`177` hidden simulation tests, `0` `clippy` / `0` `unsafe`).
 - **`S7A` Recall** — final 16-question closed-book exam across all 5 prior projects with **`0` tools**.
 
-| Model | Window (`cfg / max`, cap) | KV-Cache | **T3: Code Audit** *(vs. isolated)* | **T4: Spec Audit** | **T5: Rust Coding** | **S7A** Pure Recall |
+| Model | Window (`cap`) | KV-Cache | **T3: Code Audit** *(vs. isolated)* | **T4: Spec Audit** | **T5: Rust Coding** | **S7A** Pure Recall |
 |---|---|---:|---|---|---|---|
-| `DeepSeek-V4.1-flash (1214)` | `1M / 1M` (`400K`) | `96.1%` | **84.4** *(vs. `19.4`, **4.3×**)* | `71.7` (`22/22` anchors) | **87.1** (`176/177` tests) | `5/5`, `100%` exact |
-| `GLM-5.3-flash` *(GPU)* | `389K / 512K` (`280K`) | `94.2%` | **45.0** *(vs. `11.5`, **3.9×**)* | **83.1** (`6/6` consensus) | `0.0` *(patch loop `95/95`)* | `5/5`, `49/49` exact |
-| `Qwen4-35B-A3B` *(CPU, 48 thr.)* | `1M / 1M` (`400K`) | **`97.0%`** | **44.4** *(vs. `19.1`, **2.3×**)* | `68.3` (`11/11` anchors) | **75.8** (`160/177` tests) | `5/5`, `19/19` exact |
-| `Ternary-Bonsai-2-27B` *(2.13 bpw)* | `256K / 256K` (`189K`) | `93.9%` | **27.8** *(beat isol. `Sonnet 5.5`)* | `55.0` (`6/6` anchors) | `0.0` *(stopped: pseudocode)* | `5/5`, `37/37` exact |
+| `Gemini-4-Neon` (`high`) | `1M` (`400K`) | `ACP*` | **84.4** (`8.5/9`, 9/9u) | **90.0** (`24/24` anc.) | **87.5** (**`177/177`**) | `5/5`, `0` hall. |
+| `Gemini-Helium` (`high`) | `512K` (`377K`) | `ACP*` | **89.4** (`8.5/9`, `#1`!) | **90.0** (`29/29` anc.) | **81.3** (`174/177`) | `5/5`, `0` hall. |
+| `GPT-6.3-Astra` (`high`) | `272K` (`196K`) | `88.5%` | **78.9** (`8.0/9`, 9/9u) | **88.3** (`75/75` anc.) | **92.5** (**`177/177`**, Tier-2!) | `5/5`, `0` hall. |
+| `Claude Sonnet 5.5` (`high`) | `1M` (`400K`) | `60.4%`† | **72.2** *(vs. `10.0`, **7.2×**, 0 tr.)* | **90.0** (`50/50` anc.) | **92.5** (**`177/177`**, `9/12` m.) | `5/5`, `0` hall. |
+| `DeepSeek-V4.1-flash (1214)` | `1M` (`400K`) | `96.1%` | **84.4** *(vs. `19.4`, **4.3×**)* | `71.7` (`22/22` anc.) | **87.1** (`176/177`, Tier-2!) | `5/5`, `0` hall. |
+| `Gemini-4-Hydrogen` (`high`) | `1M` (`400K`) | `ACP*` | `33.9` (`3.5/9`) | `79.3` (`22/23` anc.) | **85.0** (**`177/177`**, 2× Tier-2!) | `2/5` → **`5/5` in S7B** |
+| `Qwen4-35B-A3B` *(CPU, 48 thr.)* | `1M` (`400K`) | **`97.0%`** | **44.4** *(vs. `19.1`, **2.3×**)* | `68.3` (`11/11` anc.) | **75.8** (`160/177`) | `5/5`, `19/19` exact |
+| `GLM-5.3-flash` *(GPU)* | `380K` (`280K`) | `94.2%` | **45.0** *(vs. `11.5`, **3.9×**)* | **83.1** (`6/6` cons.) | `0.0` *(patch loop `95/95`)* | `5/5`, `49/49` exact |
+| `Ternary-Bonsai-2-27B` *(2.13b)* | `256K` (`189K`) | `93.9%` | **27.8** *(beat isol. `Sonnet 5.5`)* | `55.0` (`6/6` anc.) | `0.0` *(stopped: pseudocode)* | `5/5`, `37/37` exact |
+| `GPT-6.2-Sol` (`high`) | `500K` (`360K`) | `88.4%` | *(blocked: safety filter)* | `78.3` (`40/40` anc.) | `0.4` *(host guardrail refusal)* | `4/4` *(honest on S3)* |
 
-**Key findings across all 4 families:**
-- **Every tested model jumped `2.3×–4.3×` on `T3`:** Tier-1 `C-NNN` card paging prevented prompt saturation across all `8,125` lines; even `2.13 bpw` `Bonsai-2-27B` (`27.8`) outscored isolated `Sonnet 5.5` (`10`) and `DeepSeek` (`19.4`).
-- **High KV-cache hit rate (`93.9%–97.0%`) and lower API bills:** on `DeepSeek-V4.1-flash` (`72 min`, `153` calls, `40.3M` tokens, 1 live Tier-2 fold at `400K`), cache preservation yielded **`~2.7×` lower modeled cached-API cost** than frequent compaction while avoiding `+82%` linear context bloat.
-- **Zero hallucinations in `S7A` (`0` tools) across `1–3` Tier-2 folds:** all 4 models recalled `5/5` stage anchors and `100%` of disk-checked facts; `DeepSeek` (`87.1`) and `Qwen4` (`75.8`) preserved strong Rust coding quality late in the session.
-- **Crucial lesson for small models (`S7B`):** `DeepSeek`, `GLM`, and `Qwen4` all self-filtered `foreign_session: true` records autonomously, whereas `2.13 bpw` `Bonsai-2-27B` still adopted `Qwen4`'s `S6` summary as its own — motivating **`session_only=True` by default** in `hippo_search`.
+*\* `ACP*`: ACP bridge uses incremental session caching (`cache=hit`), without reporting OpenAI `cached_tokens`. † `Claude Sonnet 5.5` hit `85.3%–96.6%` KV-cache during `S5`–`S7A`.*
 
-> **Honest boundaries & roadmap:** `epoch-memory` gives agents **effectively unbounded session longevity**, *not* a larger raw single-turn physical attention window; unlogged micro-details do not survive Tier-2 folds verbatim, and tool/coding discipline still depends on the underlying model. Author-run stress tests currently cover **4 model families** (`DeepSeek`, `GLM`, `Qwen4`, `Ternary-Bonsai`) on a private benchmark suite without per-component ablations yet (see full methodology, `llama.cpp` anti-loop recipe, and `v0.4.0`/`v0.4.1` fixes in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)). **Additional model families (Claude, Gemini, GPT) and ablations are planned.**
+**Key findings across all 10 models (7 families):**
+- **`2.3×–7.2×` leap on large-codebase blind audits (`T3`):** `Claude Sonnet 5.5` jumped **`10.0 → 72.2` (`7.2×`, `0` traps)**, `DeepSeek` jumped **`4.3×` (`84.4`)**, `GLM` jumped **`3.9×` (`45.0`)**, `Gemini-Helium` set a new record (**`89.4`**, 9/9 union), and even `2.13 bpw` `Bonsai-2-27B` (`27.8`) outscored isolated `Sonnet 5.5` (`10`) and `DeepSeek` (`19.4`).
+- **Four models hit `177 / 177 = 100.0%` on `T5` Rust coding at Stage 6:** `GPT-6.3-Astra` (`92.5`, right across a live Tier-2 fold in a `272K` window), `Claude Sonnet 5.5` (`92.5`), `Gemini-4-Neon` (`87.5`, entire 8-stage run in `41 min`), and `Gemini-4-Hydrogen` (`85.0`, across **2 live Tier-2 folds**).
+- **Zero hallucinations across all 10 models in `S7A` (`0` tools):** `9/10` recalled `100%` of their completed stage anchors in pure context, and `Gemini-4-Hydrogen` honestly answered `"I don't remember"` for folded epochs `S1`–`S3` in `S7A` before recovering **all `5/5`** from `HippoGraph L4` in `S7B` with `0` disk reads.
+- **High KV-cache hit rate (`88.4%–97.0%`) & `~2.7×` lower modeled cached-API cost** vs. frequent compaction (`DeepSeek-V4.1-flash`); `S7B` across all 10 models also surfaced concrete `v0.4.2` hardening items (`session_only=True` default for small models, test-fixture `C-REDACTED` tuning, paginated `reload_card`).
+
+> **Honest boundaries & roadmap:** `epoch-memory` gives agents **effectively unbounded session longevity**, *not* a larger raw single-turn physical attention window; unlogged micro-details do not survive Tier-2 folds verbatim, and tool/coding discipline still depends on the underlying model and host guardrails. Stress tests now cover **10 models across 7 families** (`Gemini 4`, `GPT-6`, `Claude 5.5`, `DeepSeek 4.1`, `GLM 5.3`, `Qwen 4`, `Ternary-Bonsai 2`) on a private benchmark suite without per-component ablations yet (see full telemetry, `llama.cpp` anti-loop recipe, and `v0.4.0`–`v0.4.2` details in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)). **Per-component ablations and head-to-head compactor comparisons are planned.**
 
 ### Reproducible Local Benchmark (Zero Dependencies)
 No GPU or API keys needed — verifies `~7ms` p50 hybrid search over 500 records (with 3-layer `MemoryGuard` active), `4.75×` Tier 1 reduction with verbatim card reload, `0.0%` loss across `+5-year` OS clock jump & `1,000` non-interactive `cron` turns, and `0` superseded leaks:
@@ -213,7 +221,7 @@ See [adapters/configs/hermes.config.yaml](adapters/configs/hermes.config.yaml) f
 
 ## Documentation
 
-- **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — 4-model long-horizon stress-test report (`DeepSeek`, `GLM`, `Qwen4`, `Ternary-Bonsai`), baseline comparisons, recall audit, capabilities, honest limitations, and token/cost economics.
+- **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — 10-model long-horizon stress-test report across 7 families (`Gemini 4`, `GPT-6`, `Claude 5.5`, `DeepSeek`, `GLM`, `Qwen4`, `Ternary-Bonsai`), baseline comparisons, recall audit, capabilities, honest limitations, and token/cost economics.
 - **[docs/TUNING.md](docs/TUNING.md)** — Full parameter reference, safe ranges, presets (32K–512K windows, coding vs. personal agents), and known pitfalls.
 - **[docs/INTEGRATIONS.md](docs/INTEGRATIONS.md)** — Memory taxonomy (`L3/L4/L5` vs. `L6` RAG/Wiki), composite RAG patterns, external embedders, and standalone module usage.
 - **[CHANGELOG.md](CHANGELOG.md)** — Release history (`v0.4.1`, `v0.4.0`, `v0.3.2`, `v0.3.1`) and bug-fix summary.
