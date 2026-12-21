@@ -117,12 +117,18 @@ In a single continuous **72-minute session** on Hermes (`153` LLM calls, `0` res
 - **Zero coding degradation across Tier-2 folding (`T5`, offline Rust P2P NAT crate):** **`87.1 / 100`** (**`176 / 177 = 99.4%`** hidden tests, `0` `clippy` warnings, `0` `unsafe`) on Stage 6 after 40+ minutes of task switching.
 - **Exact recall & zero hallucinations:** **5/5** stage anchors, numeric parameters, method line numbers, and protocol timers recalled in pure context (`0` tools); verbatim full `cargo test` and report logs restored via `reload_card` (`0` disk reads); honest `"I don't remember"` on 2 unlogged draft details.
 
-### Second Multi-Model Stress Test (`GLM-5.3-flash`, `reasoning=high`, Local Serving)
-In the same 8-stage continuous session (`58 min`, `160` calls, `29.7M` `prompt_tokens`, **`94.2%` KV-cache hit**, **window: `389,120` configured / `524,288` physical `max_model_len`**, effective thresholds `180K / 280K` → **2 live Tier-2 folds**):
-- **`T3` blind code audit jumped 3.9×:** **`45.0 / 100`** (`4.5/9`, `6/9` union, `1` trap) vs `11.5` isolated (`high`); verified identically across 4 judges (`Opus 5.5 = 45.0`, `Gemini = 45.0`, `GLM = 56.1`, `DeepSeek = 61.7`).
-- **`T4` spec audit jumped +14.1 points:** **`83.1 / 100`** (`6/6` consensus, `17/18` themes, `28/29` strict + `1` partial anchors) vs `69` isolated average.
-- **`T5` Rust coding:** **`0.0 / 100`** — hit `95/95` iterations due to a repeated identical `patch` loop (not memory loss; honest recall confirmed the red build with `0` hallucinations).
-- **Recall:** `5/5` stage anchors and `49/49` disk-checked details exact after 2 Tier-2 folds; model self-detected cross-session anchor collisions in `hippo_search`. Full breakdown: [docs/BENCHMARKS.md](docs/BENCHMARKS.md#8-second-long-horizon-stress-test-glm-53-flash-reasoninghigh-local-serving).
+### Multi-Model Summary (4 Families Tested)
+All 4 models ran the same 8-stage multi-project pipeline (`S1`–`S7B`), and **every one jumped sharply on the 599 KB blind code audit (`T3`)** with `epoch-memory`:
+
+| Model | Window (`cfg / max`) | KV-Cache | **T3** (`0–100`) | **T4** (`0–100`) | **T5** (`0–100`) | Pure Recall `S7A` |
+|---|---|---:|---:|---:|---:|---|
+| `DeepSeek-V4.1-flash (1214)` | `1M / 1M` (`400K` cap) | `96.1%` | **84.4** (`8.5/9`) | `71.7` (`22/22`) | **87.1** (`176/177`) | `5/5`, 0 hall. |
+| `GLM-5.3-flash` | `389K / 512K` (`280K` cap) | `94.2%` | **45.0** (`4.5/9`, **3.9×**) | **83.1** (`28/29+1`) | `0.0` *(loop `95/95`)* | `5/5`, `49/49` |
+| `Qwen4-35B-A3B` *(CPU, 48 thr.)* | `1M / 1M` (`400K` cap) | **`97.0%`** | **44.4** (`4.0/9`, `0` traps) | `68.3` (`11/11`) | **75.8** (`160/177`) | `5/5`, `19/19` |
+| `Ternary-Bonsai-2-27B` *(2.13 bpw)* | `256K / 256K` (`189K` cap) | `93.9%` | **27.8** (`2.5/9`, `0` traps) | `55.0` (`6/6`, cal.) | `0.0` *(pseudocode)* | `5/5`, `37/37` |
+
+- **Crucial multi-model lesson (`S7B`):** Large/medium models (`DeepSeek`, `GLM`, `Qwen4`) ignored `foreign_session: true` hits autonomously, whereas `2.13 bpw` `Bonsai-2-27B` still accidentally adopted another session's `S6` summary — motivating **`session_only=True` by default** in `hippo_search`.
+- Full telemetry, anti-loop `llama.cpp` recipe (`DRY 0.8 + min-p 0 + reasoning-budget 16384 + -n -1`), and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
 
 > **Honest boundaries & roadmap:** `epoch-memory` gives agents **effectively unbounded session longevity**, *not* a larger raw single-turn physical attention window; unlogged micro-details do not survive Tier-2 folds verbatim, and recall discipline depends on model tool-use quality. Author-run stress tests so far cover 2 model families (`DeepSeek` and `GLM`) on a private benchmark suite without per-component ablations yet (see full limits and `v0.4.0` fixes in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)). **Additional model families (Claude, Gemini, GPT, Qwen) and ablations are planned.**
 
@@ -224,4 +230,5 @@ node --check adapters/opencode/index.js
 ## License
 
 Licensed under the [Apache License 2.0](LICENSE). Copyright 2026 `tramtura`.
+
 

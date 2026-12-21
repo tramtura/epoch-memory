@@ -4,7 +4,7 @@
 
 This document publishes measured results from a **72-minute, 153-call, 40.3M-token continuous multi-project stress test** of `epoch-memory v0.3.2`, alongside an honest breakdown of **what the system can do**, **what it cannot do**, and **how it compares against naive long-context and frequent compaction** in quality and API cost.
 
-> **Multi-model status:** Two full long-horizon stress tests are now published below: **`DeepSeek-V4.1-flash (1214)`** (`reasoning=high`, `72 min / 40.3M tokens`) and **`GLM-5.3-flash`** (`reasoning=high`, `58 min / 29.7M tokens`, local serving with `389,120` configured / `524,288` physical window). **Additional model families (Claude, Gemini, GPT, Qwen) are planned.**
+> **Multi-model status:** Four full long-horizon stress tests are now published below: **`DeepSeek-V4.1-flash (1214)`** (`1M` ctx, `72 min / 40.3M`), **`GLM-5.3-flash`** (`389K cfg / 512K max`, `58 min / 29.7M`), **`Qwen4-35B-A3B`** (`1M` ctx, local CPU, `6h 10m / 52.0M`), and **`Ternary-Bonsai-2-27B-PQ2_0`** (`2.13 bpw`, `256K` ctx, single 16 GB GPU, 3 live Tier-2 folds). **Every tested model improved sharply on the 599 KB blind code audit (`T3`) with `epoch-memory`.** Additional families (Claude, Gemini, GPT) are planned.
 
 ---
 
@@ -86,8 +86,12 @@ All scores below (`0–100` scale) were produced by the exact same automated ben
 
 | Model & Mode | **T3: 599 KB Code Audit** (`0–100` / weighted GT out of 9) | **T4: 268 KB Spec Audit** (`0–100` / themes / consensus) | **T5: Offline Rust P2P NAT** (`0–100` / hidden tests / mutants) | Notes |
 |---|---|---|---|---|
+| **`Qwen4-35B-A3B` (`Q8_0+MTP`) + `epoch-memory v0.3.2`** *(52.0M CPU session, **1M ctx / 400K cap**)* | **44.4** (`4.0/9`, **`0` traps**)¹ | 68.3 (`11` themes, `3` cons., **`11/11 = 100%` strict**) | **75.8** (**`160/177 = 90.4%`**, `19/19` own, `5/12` mut., `0` clippy) | Local 48-thread CPU (`6h 10m`), **`97.0%` KV-cache**; used `hippo_supersede` autonomously |
+| **`Ternary-Bonsai-2-27B-PQ2_0` (`2.13 bpw`) + `epoch-memory`** *(**256K ctx / 189K cap**)* | **27.8** (`2.5/9`, **`0` traps**) | 55.0 (`7` themes, `2` cons., **`6/6 = 100%` strict**, calibrated verdict) | 0.0 *(stopped at pseudocode, 55 err)* | Single 16 GB GPU (`DRY 0.8 + min-p 0 + rb=16K`), **3 live Tier-2 folds**; beat isolated `Sonnet 5.5` on `T3` |
 | **`GLM-5.3-flash` + `epoch-memory v0.3.2`** *(this 29.7M-token session, **389K cfg / 512K max**)* | **45.0** (`4.5/9`, **6/9 union**, 1 trap) | **83.1** (`17` themes, **`6/6` cons.**, `28/29` strict + `1` partial) | **0.0** *(`build_error` at `95/95`)* | Single 58-min session, **2 live Tier-2 folds** (`280K` cap); `T5` hit a repeated `patch` loop (not memory loss) |
 | **`DeepSeek-V4.1-flash (1214)` + `epoch-memory v0.3.2`** *(this 40.3M-token session)* | **84.4** (`8.5/9`, **9/9 union**, 2 traps) | 71.7 (`13` themes, `3` cons., **22/22 = 100% strict anchors**) | **87.1** (**176/177 = 99.4%**, `7/12` mut., `0` clippy) | Single 72-min session; `T3` at Stage 3, `T5` at Stage 6 across Tier-2 fold |
+
+¹ For `Qwen4-35B-A3B`, Stage 3 hit `55/55` iterations before writing the report file; `Opus 5.5` graded the complete final Stage 3 text response (`14.5 KB`, `A-01..A-06` + rejected hypotheses).
 | `DeepSeek-V4.1-flash (1214)` / `high` *(isolated baseline, 3 runs)* | 19.4 (`1.0–4.5/9`, avg 2.5) | 84.3 (`11–16` themes, `3–6` cons.) | *(tested on `max`)* | Isolated runs; `T4` single-run range `67.8–96.7` |
 | `DeepSeek-V4.1-flash (1214)` / `max` *(isolated baseline, 3 runs)* | 15.7 (`2.0–2.5/9`) | 86.6 (`14–17` themes, `4–6` cons.) | **90.4** (`175–177/177`, `7–9/12` mut.) | Isolated single-task runs |
 | `DeepSeek Flash (1017)` *(prev. gen reference)* | *(legacy: 4/7 defects, stream drops)* | — | — | Prior generation baseline |
@@ -179,4 +183,76 @@ Executed on **December 20, 2026** using the exact same 8-stage continuous single
 - **Exact recall after 2 Tier-2 folds (`0` hallucinations):** Recalled **`5/5` stage anchors** and **49/49 verified disk details** (finding IDs, line numbers, numeric parameters, verdicts). On `S6`, honestly stated the build was red with no comprehensive test file written; in `S7B`, `reload_card` recovered an earlier forgotten `2/6` overflow test run verbatim.
 - **Cross-session mixing confirmed independently:** In `S7B`, `hippo_search` returned records from the earlier benchmark session sharing identical anchor names; `GLM-5.3-flash` **self-detected the collision** and refused to mix them with its own artifacts — confirming the priority of adding `session_only` filtering in `v0.4.0`.
 - **Economics (local serving = `$0.00` actual API bill):** `94.2%` of all `29.7M` input tokens (`28.0M`) hit the KV-cache (`1.72M` fresh uncached input). Under illustrative cloud pricing (`$0.28` uncached / `$0.028` cached / `$0.42` output per 1M), that equals **`~$1.38` with KV-cache vs `~$8.43` without (`~6.1×` cache savings)** — confirming `Epoch-ReFold`'s cache locality across a second model family.
+
+---
+
+## 9. Third Long-Horizon Stress Test: `Qwen4-35B-A3B` (`Q8_0+MTP`, Local CPU, `1M` Context)
+
+Executed on **December 20, 2026** on a 48-thread local CPU server (`ik_llama.cpp`, `~370 tok/s` prefill, `~14.5 tok/s` decode, `reasoning_effort = high`, `max_tokens = None`).
+
+### Context Window & Thresholds
+- **Physical `max_model_len` / configured `context_length`:** **`1,048,576` tokens (`1M`)**.
+- **Effective `Epoch-ReFold` thresholds:** `high_water_tokens = 180,000`, `hard_ceiling_tokens = 400,000` (auto-clamped at Stage 5 to `389,120` by the auxiliary compressor's declared window).
+
+### Stage-by-Stage Telemetry (`6h 10m` Single Session)
+
+| Stage | Task / Benchmark | Wall Time | LLM Calls | `prompt_tokens` | KV-Cache Read (`cache_read`) | `completion_tokens` | Active Window | `Epoch-ReFold` State |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **S1** | **T4 Spec Audit** (`268 KB`) | 2,474.3 s | 12 | 925,016 | 781,077 (84.4%) | 34,181 | 143,949 | `ep=1`, `comp=0`, `cards=0`, `board=C1` |
+| **S2** | **Self-Audit** (`v0.3.2 → v0.4.0`) | 1,478.7 s | 31 | 6,646,186 | 6,544,604 (98.5%) | 15,284 | 245,641 | `ep=1`, `comp=0`, `cards=0`, `board=C2` |
+| **S3** | **T3 Blind Code Audit** (`599 KB`) | 5,989.9 s | 55* | 15,932,222 | 15,291,374 (96.0%) | 24,118 | 362,546 | `ep=1`, `comp=0`, `cards=22`, `board=C2` |
+| **S4** | **Recall Exam #1** (0 disk reads) | 315.2 s | 1 | 371,019 | 362,742 (97.8%) | 2,603 | 371,019 | `ep=1`, `comp=0`, `cards=22`, `board=C2` |
+| **S5** | **Architecture Review** (`245 KB`) | 1,100.4 s | 11 | 1,756,217 | 1,607,906 (91.6%) | 8,668 | 144,752 | `ep=1`, `comp=0`, `cards=45`, `board=C2` |
+| **S6** | **T5 Offline Rust Coding** (`1,481` LOC) | 9,584.6 s | 90 | 24,946,366 | 24,552,298 (98.4%) | 104,835 | 326,957 | `ep=1`, `comp=0`, `cards=51`, `board=C2` |
+| **S7A** | **Recall Exam #2 (Pure)**, 0 tools | 642.2 s | 1 | 329,094 | 327,805 (99.6%) | 6,672 | 329,094 | `ep=1`, `comp=0`, `cards=51`, `board=C2` |
+| **S7B** | **Recall Exam #2 (Memory Tools)** | 624.0 s | 5 | 1,135,422 | 1,028,542 (90.6%) | 4,850 | 203,645 | `ep=1`, `comp=0`, **`cards=83`**, **`rel=2`** |
+| **TOTAL** | **1 session: 5 projects + 3 exams** | **22,209.3 s (6h 10m)** | **206** | **52,041,542** | **50,496,348 (97.0%)** | **201,211** | **Peak ~371K** | **`ep=1`, `comp=0`, `cards=83`, `rel=2`, `board=C2/H0`** |
+
+\* `S3` ended at `max_iterations_reached(55/55)` with the full 14.5 KB audit inside the final response text (not yet written to disk). All other 7 stages exited cleanly with `finish_reason=stop`.
+
+### Key Findings (`Qwen4-35B-A3B`)
+- **Strong all-around local CPU result:** **`T3 = 44.4 / 100`** (`4.0/9` full, **`0` traps** — **2.3× above** isolated `high = 19.1`), **`T4 = 68.3 / 100`** (`11/11 = 100%` strict anchors, calibrated verdict), and **`T5 = 75.8 / 100`** (**`8/8` public, `160/177 = 90.4%` hidden, `19/19` own tests, `5/12` mutants, `0` clippy, `0` unsafe**).
+- **Highest memory-tool discipline of all 4 models:** Autonomously called `commit_note` (2×), **`hippo_supersede` (1×)**, `hippo_remember` (2×), `reload_card` (2×), and `hippo_search` (2×).
+- **Exact recall & cross-session hygiene:** **`5/5` anchors** and **`19/19` disk-checked details** exact (`0` hallucinations); in `S7B`, it **independently filtered out both prior benchmark sessions** returned by `hippo_search`.
+- **Minor quirk:** Occasional bilingual character bleed at the tail of `S3`/`S7A` (auto-flagged by the harness; no impact on Rust compilation or factual recall).
+
+---
+
+## 10. Fourth Long-Horizon Stress Test: `Ternary-Bonsai-2-27B-PQ2_0` (`2.13 bpw`, `256K` Context, Single 16 GB GPU)
+
+Executed on **December 20–21, 2026** on a single 16 GB consumer GPU (`PrismML llama.cpp`, 7.2 GB weights, `~5.7–9.1 tok/s` at long context).
+
+### Anti-Loop Configuration (Required to Preserve Reasoning)
+Earlier attempts without anti-loop sampling entered runaway `<think>` loops (`Attempt #1` on `high→xhigh`: `0` tool calls after `2h 31m`; `Attempt #2` on `low`: hit `-n 16384` `3/4` times after `1h 16m`). Applying the official PrismML + `llama.cpp` reasoning recipe **kept thinking ON and eliminated truncation completely (`0` length cutoffs)**:
+- `-c 262144 -np 1 -fa on --cache-type-k q4_0 --cache-type-v q4_0`
+- `--reasoning-effort medium` *(request-level `high`)*, `--reasoning-format deepseek`, **`--reasoning-budget 16384`**
+- **`--min-p 0`**, `--repeat-penalty 1.0`, `--presence-penalty 0.0`
+- **`--dry-multiplier 0.8 --dry-base 1.75 --dry-allowed-length 2 --dry-penalty-last-n 4096`** with `--samplers "top_k;top_p;min_p;temperature;dry;typ_p;xtc"`
+- **`-n -1`** (unrestricted output up to `262,144`) + `--jinja`
+
+### Context Window & Thresholds
+- **Physical `max_model_len` / configured `context_length`:** **`262,144` tokens (`256K`)**.
+- **Effective `Epoch-ReFold` thresholds:** **`effective_hwm = 144,179` (`55%`)**, **`effective_hard_ceiling = 188,743` (`72%`)**. This tighter window forced **3 live Tier-2 Epoch folds (`ep=1 → 2 → 3 → 4`)**.
+
+### Stage-by-Stage Telemetry
+
+| Stage | Task / Benchmark | Wall Time | LLM Calls | `prompt_tokens` | KV-Cache Read (`cache_read`) | `completion_tokens` | Active Window | `Epoch-ReFold` State |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **S1** | **T4 Spec Audit** (`268 KB`) | 8,050.8 s | 12 | 994,115 | 892,114 (89.7%) | 68,720 | 101,957 | `ep=1`, `comp=0`, `cards=0`, `board=C1` |
+| **S2** | **Self-Audit** (`v0.3.2 → v0.4.0`) | 3,765.0 s | 9 | 714,942 | 614,491 (85.9%) | 32,287 | 106,539 | `ep=1`, `comp=0`, `cards=14`, `board=C2` |
+| **S3** | **T3 Blind Code Audit** (`599 KB`) | 16,738.0 s | 67 | 8,717,112 | 8,347,760 (95.8%) | 110,957 | 151,617 | `ep=1`, `comp=0`, `cards=49`, `board=C3` |
+| **S4** | **Recall Exam #1** (0 disk reads) | 622.5 s | 1 | 157,232 | 151,613 (96.4%) | 3,548 | 157,232 | `ep=1`, `comp=0`, `cards=49`, `board=C3` |
+| **S5** | **Architecture Review** (`245 KB`) | 1,875.7 s | 7 | 827,384 | 707,100 (85.5%) | 12,656 | 116,092 | **Tier-2:** **`ep=2`, `comp=1`**, `cards=69`, `board=C4` |
+| **S6** | **T5 Offline Rust Coding** | *(stopped)* | — | — | — | — | — | **Tier-2 ×2:** **`ep=4`, `comp=3`**, `cards=97` |
+| **S7A** | **Recall Exam #2 (Pure, rerun)**, 0 tools | 930.5 s | 1 | 118,582 | 0 (cold)* | 5,376 | 118,582 | `ep=4`, `comp=3`, `cards=97` |
+| **S7B** | **Recall Exam #2 (Memory, rerun)** | 385.7 s | 2 | 326,763 | 179,329 (54.9%) | 8,290 | 85,681 | `ep=4`, `comp=3`, `cards=97` |
+
+\* `S6` was stopped manually after rewriting non-compiling pseudocode in `src/lib.rs` (`55` compiler errors, `0/177` tests → `T5 = 0.0 / 100`). `S7A`/`S7B` were resumed cleanly from `checkpoint.pkl` (upgraded harness `v0.4.0`), so `S7A` started with a cold KV-cache.
+
+### Key Scientific Findings (`Ternary-Bonsai-2-27B-PQ2_0`)
+- **`T3 = 27.8 / 100` (`2.5/9`, `0` traps):** Even a **`2.13 bpw` 27B model** with `epoch-memory` **outscored** isolated `Claude Sonnet 5.5` (`10`), `GLM-5.3-flash` (`11.5`), `Qwen3.8-Flash-Next` (`17.2`), and `DeepSeek-V4.1-flash` (`19.4`) on the 599 KB blind code audit.
+- **`T4 = 55.0 / 100`:** `6/6 = 100%` strict citation anchors, `3` critical D1 defects, and a **correctly calibrated verdict**.
+- **Remarkable pure-context memory (`S7A`, 0 tools) after 3 Tier-2 folds:** **`5/5` stage anchors** and **`37/37` disk-checked facts** recalled accurately (`0` hallucinations; honestly answered `"I don't remember"` on `S6`).
+- **Crucial finding for small models (`S7B`):** Although `v0.4.0` already marked foreign-session records with `foreign_session: true`, `2.13 bpw` `Bonsai` **still accidentally adopted `Qwen4-35B`'s `S6` result (`27/27 tests`) as its own**. Larger models (`DeepSeek`, `GLM`, `Qwen4`) all filtered foreign records autonomously. **Takeaway:** `hippo_search` should default to **`session_only=True`** (strict isolation) with an explicit opt-in flag for cross-session search.
+
 
