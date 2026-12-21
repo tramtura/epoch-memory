@@ -153,7 +153,7 @@ store.advance_turn_tick(1)
 store.close()
 ```
 
-Or via MCP with only L4 tools (`hippo_search`, `hippo_remember`, `hippo_supersede`):
+Or via MCP with only L4 tools (`hippo_search`, `hippo_read`, `hippo_remember`, `hippo_supersede`):
 ```bash
 epoch-memory-mcp --data-dir ~/.epoch-memory/solo --no-context-tools
 ```

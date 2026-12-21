@@ -108,29 +108,29 @@ Every threshold is configurable for small (`32K–64K`) or large (`200K–512K`)
 
 ## Measured Impact, Capabilities & Honest Limits
 
-Full methodology, cross-model comparison tables, recall audit, and API cost analysis are published in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
+Full methodology, baseline comparisons, per-model telemetry, recall audit, and API cost analysis are published in **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
 
-### 72-Minute / 40.3M-Token Long-Horizon Stress Test (`DeepSeek-V4.1-flash 1214`, `reasoning=high`)
-In a single continuous **72-minute session** on Hermes (`153` LLM calls, `0` restarts, `0` subagents, `0` LLM calls for Tier-2 folding) across **5 heterogeneous private benchmark projects + 3 recall exams** (`high_water=180K`, `hard_ceiling=400K`):
-- **40.3M cumulative `prompt_tokens` with `96.1%` KV-cache hit rate** (`38.7M` cached reads) — **`132` heavy tool outputs (`1.58 MB`)** paged to `C-001..C-132` cards and a live deterministic **Tier-2 Epoch 1 → 2 fold at `400,347` tokens** (`~2.7×` lower *modeled* cached-API cost vs. frequent compaction; avoids `+82%` *modeled* linear context bloat).
-- **4.3× jump on large-codebase blind audit (`T3`, 599 KB / 8,125 LOC):** **`84.4 / 100`** (`8.5 / 9.0` ground-truth defects — **9/9 union**) vs. `19.4 / 100` for the exact same model on an isolated baseline *without tool-output paging* (not compared against Claude Code compaction or other memory frameworks yet).
-- **Zero coding degradation across Tier-2 folding (`T5`, offline Rust P2P NAT crate):** **`87.1 / 100`** (**`176 / 177 = 99.4%`** hidden tests, `0` `clippy` warnings, `0` `unsafe`) on Stage 6 after 40+ minutes of task switching.
-- **Exact recall & zero hallucinations:** **5/5** stage anchors, numeric parameters, method line numbers, and protocol timers recalled in pure context (`0` tools); verbatim full `cargo test` and report logs restored via `reload_card` (`0` disk reads); honest `"I don't remember"` on 2 unlogged draft details.
+### 4-Model Long-Horizon Stress Test (Same 8-Stage Continuous Session)
+Each model ran **one continuous multi-project session** (`5` engineering tasks + `3` memory recall exams, `0` restarts, `0` subagents, `0` LLM calls inside `Epoch-ReFold` Tier-2):
+- **`T3` (`0–100`)** — blind bug/security audit of a `599 KB` (`8,125`-line) codebase (finding `9` hidden defects without falling for traps).
+- **`T4` (`0–100`)** — audit of a `268 KB` architecture spec (citation anchors, themes, verdict calibration).
+- **`T5` (`0–100`)** — writing an offline Rust P2P NAT crate from scratch at Stage 6 (`177` hidden simulation tests, `0` `clippy` / `0` `unsafe`).
+- **`S7A` Recall** — final 16-question closed-book exam across all 5 prior projects with **`0` tools**.
 
-### Multi-Model Summary (4 Families Tested)
-All 4 models ran the same 8-stage multi-project pipeline (`S1`–`S7B`), and **every one jumped sharply on the 599 KB blind code audit (`T3`)** with `epoch-memory`:
+| Model | Window (`cfg / max`, cap) | KV-Cache | **T3: Code Audit** *(vs. isolated)* | **T4: Spec Audit** | **T5: Rust Coding** | **S7A** Pure Recall |
+|---|---|---:|---|---|---|---|
+| `DeepSeek-V4.1-flash (1214)` | `1M / 1M` (`400K`) | `96.1%` | **84.4** *(vs. `19.4`, **4.3×**)* | `71.7` (`22/22` anchors) | **87.1** (`176/177` tests) | `5/5`, `100%` exact |
+| `GLM-5.3-flash` *(GPU)* | `389K / 512K` (`280K`) | `94.2%` | **45.0** *(vs. `11.5`, **3.9×**)* | **83.1** (`6/6` consensus) | `0.0` *(patch loop `95/95`)* | `5/5`, `49/49` exact |
+| `Qwen4-35B-A3B` *(CPU, 48 thr.)* | `1M / 1M` (`400K`) | **`97.0%`** | **44.4** *(vs. `19.1`, **2.3×**)* | `68.3` (`11/11` anchors) | **75.8** (`160/177` tests) | `5/5`, `19/19` exact |
+| `Ternary-Bonsai-2-27B` *(2.13 bpw)* | `256K / 256K` (`189K`) | `93.9%` | **27.8** *(beat isol. `Sonnet 5.5`)* | `55.0` (`6/6` anchors) | `0.0` *(stopped: pseudocode)* | `5/5`, `37/37` exact |
 
-| Model | Window (`cfg / max`) | KV-Cache | **T3** (`0–100`) | **T4** (`0–100`) | **T5** (`0–100`) | Pure Recall `S7A` |
-|---|---|---:|---:|---:|---:|---|
-| `DeepSeek-V4.1-flash (1214)` | `1M / 1M` (`400K` cap) | `96.1%` | **84.4** (`8.5/9`) | `71.7` (`22/22`) | **87.1** (`176/177`) | `5/5`, 0 hall. |
-| `GLM-5.3-flash` | `389K / 512K` (`280K` cap) | `94.2%` | **45.0** (`4.5/9`, **3.9×**) | **83.1** (`28/29+1`) | `0.0` *(loop `95/95`)* | `5/5`, `49/49` |
-| `Qwen4-35B-A3B` *(CPU, 48 thr.)* | `1M / 1M` (`400K` cap) | **`97.0%`** | **44.4** (`4.0/9`, `0` traps) | `68.3` (`11/11`) | **75.8** (`160/177`) | `5/5`, `19/19` |
-| `Ternary-Bonsai-2-27B` *(2.13 bpw)* | `256K / 256K` (`189K` cap) | `93.9%` | **27.8** (`2.5/9`, `0` traps) | `55.0` (`6/6`, cal.) | `0.0` *(pseudocode)* | `5/5`, `37/37` |
+**Key findings across all 4 families:**
+- **Every tested model jumped `2.3×–4.3×` on `T3`:** Tier-1 `C-NNN` card paging prevented prompt saturation across all `8,125` lines; even `2.13 bpw` `Bonsai-2-27B` (`27.8`) outscored isolated `Sonnet 5.5` (`10`) and `DeepSeek` (`19.4`).
+- **High KV-cache hit rate (`93.9%–97.0%`) and lower API bills:** on `DeepSeek-V4.1-flash` (`72 min`, `153` calls, `40.3M` tokens, 1 live Tier-2 fold at `400K`), cache preservation yielded **`~2.7×` lower modeled cached-API cost** than frequent compaction while avoiding `+82%` linear context bloat.
+- **Zero hallucinations in `S7A` (`0` tools) across `1–3` Tier-2 folds:** all 4 models recalled `5/5` stage anchors and `100%` of disk-checked facts; `DeepSeek` (`87.1`) and `Qwen4` (`75.8`) preserved strong Rust coding quality late in the session.
+- **Crucial lesson for small models (`S7B`):** `DeepSeek`, `GLM`, and `Qwen4` all self-filtered `foreign_session: true` records autonomously, whereas `2.13 bpw` `Bonsai-2-27B` still adopted `Qwen4`'s `S6` summary as its own — motivating **`session_only=True` by default** in `hippo_search`.
 
-- **Crucial multi-model lesson (`S7B`):** Large/medium models (`DeepSeek`, `GLM`, `Qwen4`) ignored `foreign_session: true` hits autonomously, whereas `2.13 bpw` `Bonsai-2-27B` still accidentally adopted another session's `S6` summary — motivating **`session_only=True` by default** in `hippo_search`.
-- Full telemetry, anti-loop `llama.cpp` recipe (`DRY 0.8 + min-p 0 + reasoning-budget 16384 + -n -1`), and caveats: [docs/BENCHMARKS.md](docs/BENCHMARKS.md).
-
-> **Honest boundaries & roadmap:** `epoch-memory` gives agents **effectively unbounded session longevity**, *not* a larger raw single-turn physical attention window; unlogged micro-details do not survive Tier-2 folds verbatim, and recall discipline depends on model tool-use quality. Author-run stress tests so far cover 2 model families (`DeepSeek` and `GLM`) on a private benchmark suite without per-component ablations yet (see full limits and `v0.4.0` fixes in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)). **Additional model families (Claude, Gemini, GPT, Qwen) and ablations are planned.**
+> **Honest boundaries & roadmap:** `epoch-memory` gives agents **effectively unbounded session longevity**, *not* a larger raw single-turn physical attention window; unlogged micro-details do not survive Tier-2 folds verbatim, and tool/coding discipline still depends on the underlying model. Author-run stress tests currently cover **4 model families** (`DeepSeek`, `GLM`, `Qwen4`, `Ternary-Bonsai`) on a private benchmark suite without per-component ablations yet (see full methodology, `llama.cpp` anti-loop recipe, and `v0.4.0`/`v0.4.1` fixes in [docs/BENCHMARKS.md](docs/BENCHMARKS.md)). **Additional model families (Claude, Gemini, GPT) and ablations are planned.**
 
 ### Reproducible Local Benchmark (Zero Dependencies)
 No GPU or API keys needed — verifies `~7ms` p50 hybrid search over 500 records (with 3-layer `MemoryGuard` active), `4.75×` Tier 1 reduction with verbatim card reload, `0.0%` loss across `+5-year` OS clock jump & `1,000` non-interactive `cron` turns, and `0` superseded leaks:
@@ -213,7 +213,7 @@ See [adapters/configs/hermes.config.yaml](adapters/configs/hermes.config.yaml) f
 
 ## Documentation
 
-- **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — 72-minute / 40.3M-token stress test report (`DeepSeek-V4.1-flash 1214`), model comparisons, capabilities, honest limitations, token/cost economics, and multi-model testing roadmap.
+- **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** — 4-model long-horizon stress-test report (`DeepSeek`, `GLM`, `Qwen4`, `Ternary-Bonsai`), baseline comparisons, recall audit, capabilities, honest limitations, and token/cost economics.
 - **[docs/TUNING.md](docs/TUNING.md)** — Full parameter reference, safe ranges, presets (32K–512K windows, coding vs. personal agents), and known pitfalls.
 - **[docs/INTEGRATIONS.md](docs/INTEGRATIONS.md)** — Memory taxonomy (`L3/L4/L5` vs. `L6` RAG/Wiki), composite RAG patterns, external embedders, and standalone module usage.
 - **[CHANGELOG.md](CHANGELOG.md)** — Release history (`v0.4.1`, `v0.4.0`, `v0.3.2`, `v0.3.1`) and bug-fix summary.

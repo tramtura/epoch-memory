@@ -153,7 +153,7 @@ store.advance_turn_tick(1)
 store.close()
 ```
 
-Или запуск MCP-сервера только с L4-инструментами (`hippo_search`, `hippo_remember`, `hippo_supersede`):
+Или запуск MCP-сервера только с L4-инструментами (`hippo_search`, `hippo_read`, `hippo_remember`, `hippo_supersede`):
 ```bash
 epoch-memory-mcp --data-dir ~/.epoch-memory/solo --no-context-tools
 ```

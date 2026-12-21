@@ -137,8 +137,8 @@ MemorySession(
 These are real failure modes discovered during live multi-session testing — read them before shipping to production:
 
 1. **Deferred / Lazy Tool Loading Breaks Autonomous Recall & Writing**
-   - If your harness hides `hippo_search`, `hippo_remember`, `hippo_supersede`, `commit_note`, or `reload_card` behind a `tool_search` / deferred schema loader, most LLMs stop using them reliably.
-   - **Fix:** Expose `epoch-memory` tools directly in the active tool list (all 6 schemas are tiny).
+   - If your harness hides `hippo_search`, `hippo_read`, `hippo_remember`, `hippo_supersede`, `commit_note`, or `reload_card` behind a `tool_search` / deferred schema loader, most LLMs stop using them reliably.
+   - **Fix:** Expose `epoch-memory` tools directly in the active tool list (all 7 schemas are tiny).
 
 2. **Forgetting `interactive=False` on `cron` / Subagents / Heartbeats**
    - Every `on_turn_complete(..., interactive=True)` advances `meta.global_turn_tick` by `+1`. If a 15-minute cron monitor calls `interactive=True`, it emits `96` ticks/day and decays human episodic memory in 2–3 days.
